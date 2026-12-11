@@ -151,6 +151,9 @@ from sglang.srt.speculative.lilicorr_utils import (
     resolve_sampling_enabled,
     target_input_embeddings,
 )
+from sglang.srt.speculative.dspark_components.dflash2_frozen import (
+    DFlash2AcceptanceHead,
+)
 from sglang.srt.speculative.online_acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
@@ -372,6 +375,7 @@ class _SelectorDraftSampler:
         sampling_enabled: bool,
         sampling_params_table: SamplingParamsTable,
         acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
+        acceptance_head: Optional[DFlash2AcceptanceHead] = None,
         fused_select: Optional[FusedSelect] = None,
     ):
         self.draft_model = draft_model
@@ -397,6 +401,11 @@ class _SelectorDraftSampler:
         )
         # The verify planner's acceptance feature and confidence, when it
         # schedules a budget.
+        self.acceptance_head = acceptance_head
+        if acceptance_head is not None:
+            self.confidence_out = torch.empty(
+                (max_bs, gamma), dtype=torch.float32, device=device
+            )
         self.acceptance_estimator = acceptance_estimator
         if acceptance_estimator is not None:
             self.feature_out = torch.empty(
@@ -446,6 +455,15 @@ class _SelectorDraftSampler:
         self.out[: tokens.numel()].copy_(tokens.reshape(-1))
         self.candidate_out[:bs].copy_(candidate_ids)
         self.q_out[:bs].copy_(q_rows)
+        if self.acceptance_head is not None:
+            self.confidence_out[:bs].copy_(
+                self.acceptance_head(
+                    _draft_rows(self.draft_model, hs),
+                    block_ids[:, 0],
+                    tokens,
+                    self.selector,
+                )
+            )
         if self.acceptance_estimator is not None:
             _walked_confidence(
                 self.acceptance_estimator,
@@ -917,14 +935,24 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     def _init_verify_planner(self) -> None:
         """Confidence-scheduled verify (SGLANG_RAGGED_VERIFY_MODE cap-accept or
-        compact) on DSpark's verify planner and target-verify executor. DFLASH
-        drafts have no confidence head: an online acceptance estimator scores
-        each draft token from the selector row it was drawn from."""
+        compact) on DSpark's verify planner and target-verify executor. Use the
+        configured post-draft head, or estimate acceptance online from the
+        selector row each token was drawn from."""
         gamma = int(self.block_size) - 1
         mode = read_ragged_verify_mode()
         self._verify_planner: Optional[DSparkVerifyPlanner] = None
         self._verify_executor: Optional[TargetVerifyExecutor] = None
         self._acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None
+        self._acceptance_head = None
+        head_path = get_spec().speculative_dflash_acceptance_head_path
+        if head_path and (
+            mode is not RaggedVerifyMode.COMPACT
+            or gamma != 15
+            or self._runtime is not None
+        ):
+            raise ValueError(
+                "The DFlash2 acceptance head requires the stock compact D16 selector path"
+            )
         # This step's acceptance feature and confidence of the drafts.
         self._draft_feature: Optional[torch.Tensor] = None
         self._draft_confidence: Optional[torch.Tensor] = None
@@ -983,6 +1011,17 @@ class DFlashWorkerV2(BaseSpecWorker):
             model_runner=self.model_runner,
             tp_sync=self._tp_sync,
         )
+        if head_path:
+            if (
+                self.draft_model.shift_label
+                or self.selector.hidden_projection.in_features != 4096
+                or self.selector.hidden_projection.out_features != 512
+            ):
+                raise ValueError(
+                    "DFlash2 head requires unshifted 4096-hidden / 512-selector features"
+                )
+            self._acceptance_head = DFlash2AcceptanceHead(head_path, self.device)
+            return
         self._acceptance_estimator = OnlineAcceptanceEstimator(
             num_positions=gamma,
             device=self.device,
@@ -1026,6 +1065,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 logger.warning(
                     "DFlash2 fused selection disabled: the NVIDIA megakernel serves DFLASH."
                 )
+            return None
+        if self._acceptance_head is not None:
             return None
         if self._acceptance_estimator is not None:
             # The confidence-scheduled verify scores each draft from the selector's lattice
@@ -1451,6 +1492,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 sampling_enabled=self._selector_sampling_enabled,
                 sampling_params_table=sampling_params_table,
                 acceptance_estimator=self._acceptance_estimator,
+                acceptance_head=self._acceptance_head,
                 fused_select=self._fused_select,
             )
         if self.lilicorr is not None:
@@ -2137,6 +2179,13 @@ class DFlashWorkerV2(BaseSpecWorker):
                 tokens=tokens,
                 temperatures=temperatures,
                 greedy_mask=greedy_mask,
+            )
+        if self._acceptance_head is not None:
+            self._draft_confidence = self._acceptance_head(
+                _draft_rows(draft_model, draft_hidden),
+                anchor_token_ids,
+                tokens,
+                self.selector,
             )
         return tokens.view(bs, num_pred)
 
@@ -3825,6 +3874,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             ].view(bs, int(self.block_size) - 1)
             if self._acceptance_estimator is not None:
                 self._draft_feature = self._draft_sampler.feature_out[:bs]
+            if (
+                self._acceptance_head is not None
+                or self._acceptance_estimator is not None
+            ):
                 self._draft_confidence = self._draft_sampler.confidence_out[:bs]
             if (
                 self.selector is not None
