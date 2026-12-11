@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import bisect
+import json
 from typing import Optional
 
 import msgspec
+
+from sglang.srt.speculative.dspark_components.dflash2_frozen import FrozenRoundCosts
 
 
 def floor_probe_index(edges: list[int], batch_tokens: int) -> int:
@@ -144,6 +147,9 @@ def profile_sps_table(
 def load_sps_table_from_path(path: str):
     with open(path, "r", encoding="utf-8") as f:
         data = f.read()
+    payload = json.loads(data)
+    if payload.get("format") == "dflash2-round-ms-v1":
+        return FrozenRoundCosts(payload)
     if '"bias_seconds"' in data:
         return SpsAdditiveCostTable.from_json(data)
     return SpsCostTable.from_json(data)
@@ -157,7 +163,9 @@ def build_uninitialized_sps_table(*, max_batch_tokens: int) -> SpsCostTable:
     )
 
 
-def is_uninitialized_sps_table(table: SpsCostTable | SpsAdditiveCostTable) -> bool:
-    if isinstance(table, SpsAdditiveCostTable):
+def is_uninitialized_sps_table(
+    table: SpsCostTable | SpsAdditiveCostTable | FrozenRoundCosts,
+) -> bool:
+    if isinstance(table, (SpsAdditiveCostTable, FrozenRoundCosts)):
         return False
     return len(table.sample_batch_tokens) <= 1

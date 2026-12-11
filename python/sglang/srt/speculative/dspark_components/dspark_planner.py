@@ -26,6 +26,7 @@ from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
 from sglang.srt.runtime_context import get_disagg, get_parallel, get_schedule, get_spec
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dspark_components.dspark_sps import (
+    FrozenRoundCosts,
     SpsAdditiveCostTable,
     SpsCostTable,
     _interp_clamped,
@@ -144,6 +145,7 @@ class DSparkVerifyPlanner:
         self._ragged_verify_mode = read_ragged_verify_mode()
         self._schedule_cfg = DSparkScheduleConfig(gamma=self.gamma)
         self._budget_planner: Optional[HostConfidenceBudgetPlanner] = None
+        self._frozen_graph_grid = None
         self._dynamic_graph_tier = False
         self._dp_tier_gather_enabled = False
         self._is_verify_all = True
@@ -159,6 +161,21 @@ class DSparkVerifyPlanner:
             sps_table = build_sps_cost_table(
                 verify_num_draft_tokens=self.verify_num_draft_tokens,
             )
+            if isinstance(sps_table, FrozenRoundCosts):
+                if (
+                    self._ragged_verify_mode is not RaggedVerifyMode.COMPACT
+                    or self.verify_num_draft_tokens != sps_table.width
+                ):
+                    raise ValueError(
+                        "Frozen DFlash2 costs require compact D16 verification"
+                    )
+                max_bs = get_schedule().max_running_requests
+                if max_bs is None or max_bs > max(sps_table.rows):
+                    raise ValueError(
+                        "Set --max-running-requests within the frozen cost table coverage"
+                    )
+                # The target graphs are captured after worker construction.
+                self._frozen_graph_grid = sps_table.grid
             self._is_verify_all = (
                 self._ragged_verify_mode is RaggedVerifyMode.COMPACT
                 and is_uninitialized_sps_table(sps_table)
@@ -318,6 +335,18 @@ class DSparkVerifyPlanner:
         requests. It cannot when even the shortest plan replays the compact
         graph of the full block, as for a single request: the step then
         verifies every draft and prices no budget."""
+        if self._frozen_graph_grid is not None:
+            runner = self.model_runner.decode_cuda_graph_runner
+            tiers = ragged_capture_num_tokens(model_runner=self.model_runner)
+            if tuple(tiers or ()) != self._frozen_graph_grid or any(
+                runner._ragged_capture_slots(t)
+                < min(t, get_schedule().max_running_requests)
+                for t in self._frozen_graph_grid
+            ):
+                raise ValueError(
+                    "Captured target graph tiers or slots differ from the measured cost table"
+                )
+            self._frozen_graph_grid = None
         if (
             self._ragged_verify_mode is not RaggedVerifyMode.COMPACT
             or not self._dynamic_graph_tier
@@ -948,9 +977,14 @@ class VerifyBudgetDecision(msgspec.Struct):
 def compute_verify_token_budget(
     *,
     history_survival_probs: torch.Tensor,
-    sps_table: Union[SpsCostTable, SpsAdditiveCostTable],
+    sps_table: Union[SpsCostTable, SpsAdditiveCostTable, FrozenRoundCosts],
     cfg: DSparkScheduleConfig,
 ) -> VerifyBudgetDecision:
+    if isinstance(sps_table, FrozenRoundCosts):
+        budget, seconds, theta = sps_table.choose(history_survival_probs)
+        return VerifyBudgetDecision(
+            budget=budget, predicted_step_seconds=seconds, predicted_theta=theta
+        )
     num_requests = history_survival_probs.shape[0]
     max_len = cfg.resolved_max_verify_len()
 
@@ -1126,7 +1160,7 @@ class HostConfidenceBudgetPlanner:
 def build_sps_cost_table(
     *,
     verify_num_draft_tokens: int,
-) -> Union[SpsCostTable, SpsAdditiveCostTable]:
+) -> Union[SpsCostTable, SpsAdditiveCostTable, FrozenRoundCosts]:
     sps_table_path = get_spec().speculative_dspark_sps_table_path
     if sps_table_path:
         return load_sps_table_from_path(sps_table_path)
