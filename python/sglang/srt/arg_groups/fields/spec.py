@@ -101,6 +101,16 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DSPARK only. Draft block size gamma (number of proposed draft tokens). The verify window is gamma + 1, so this sets --speculative-num-draft-tokens = gamma + 1. Omit to auto-infer gamma from the draft checkpoint block_size.",
     ] = None
+    speculative_dflash_profile: A[
+        Optional[str],
+        "DFlash2 compact D16 only. JSON with selector head, draft presence penalty, "
+        "graph capacities and frozen step times. See examples/dflash2_h800.",
+    ] = None
+    speculative_dflash_fixed_verify: A[
+        Optional[int],
+        "Use a fixed number of drafts per request with the DFlash2 profile. "
+        "Excludes the anchor. Omit for dynamic budgeting.",
+    ] = None
     speculative_dspark_sps_table_path: A[
         Optional[str],
         "DSPARK only. Path to a pre-profiled SPS cost table (JSON) built offline with "

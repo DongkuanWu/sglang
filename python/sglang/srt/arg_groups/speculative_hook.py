@@ -228,6 +228,23 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
     from sglang.srt.speculative.spec_registry import CustomSpecAlgo
 
+    if cfg.speculative_dflash_profile and (cfg.max_running_requests or 0) > 64:
+        raise ValueError("The DFlash D16 profile covers at most 64 running requests.")
+    fixed = cfg.speculative_dflash_fixed_verify
+    if fixed is not None and (
+        not cfg.speculative_dflash_profile or not 1 <= fixed <= 15
+    ):
+        raise ValueError("DFlash fixed verify needs a profile and 1 to 15 drafts.")
+    if cfg.speculative_dflash_profile and (
+        cfg.speculative_algorithm != "DFLASH"
+        or cfg.speculative_dspark_sps_table_path
+        or cfg.speculative_dspark_confidence_sts_path
+        or cfg.speculative_dspark_align_verify_tokens_to_graph_tier
+    ):
+        raise ValueError(
+            "A DFlash profile requires DFLASH without SPS, STS or tier overrides."
+        )
+
     # Check the canonical name after alias and draft resolution. Registered
     # algorithms provide their own validation.
     algo = SpeculativeAlgorithm.from_string(cfg.speculative_algorithm)

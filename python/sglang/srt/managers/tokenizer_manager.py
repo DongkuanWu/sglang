@@ -4935,6 +4935,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
             state.finished = recv_obj.finished_reasons[i] is not None
 
+            # Continuous-window clients need cumulative counts for in-flight requests.
+            if (
+                not state.finished
+                and get_spec().speculative_dflash_profile
+                and getattr(state.obj, "stream", False)
+            ):
+                self._calculate_spec_decoding_metrics(
+                    meta_info, recv_obj, i, request_stats
+                )
+
             # Must run after meta_info is fully populated.
             beam_out_dict = try_build_beam_search_out_dict(recv_obj, i, meta_info)
 

@@ -224,7 +224,18 @@ class HummingRunnerCore(MoeRunnerCore):
         if expected_m is not None:
             return expected_m * self.num_experts
 
-        # TODO: update for EP and DP
+        # Indexed EP sees global routes but only processes its local experts.
+        if (
+            self.num_experts < self.global_num_experts
+            and not self.config.num_fused_shared_experts
+            and getattr(self.layer, "_humming_serialized_mxfp4", False)
+        ):
+            return max(
+                1,
+                math.ceil(
+                    topk_ids.nelement() * self.num_experts / self.global_num_experts
+                ),
+            )
         return topk_ids.nelement()
 
     def get_buffer_metas(

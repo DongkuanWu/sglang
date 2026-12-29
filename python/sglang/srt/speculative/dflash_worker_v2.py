@@ -143,6 +143,10 @@ from sglang.srt.speculative.draft_worker_common import (
     make_draft_input_v2,
     make_draft_sampler_capture_hook,
 )
+from sglang.srt.speculative.dspark_components.dflash_profile import (
+    DFlashAcceptanceHead,
+    load_dflash_profile,
+)
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     ForceGreedy,
     resolve_greedy_rows_by_slot,
@@ -440,6 +444,39 @@ def _walked_confidence(
     )
 
 
+class _ProfileWalk:
+    """Share the same proposal distribution and head in eager and graph mode."""
+
+    def __init__(self, profile, selector, device, vocab_size, fixed):
+        self.presence = profile.presence_penalty
+        self.head = None if fixed else DFlashAcceptanceHead(profile, selector, device)
+        # The penalty pool can grow and change address after graph capture.
+        self.seen = (
+            torch.zeros((64, vocab_size), dtype=torch.bool, device=device)
+            if self.presence
+            else None
+        )
+
+    def prepare(self, bs, penalties):
+        if self.seen is None:
+            return
+        tables = penalties.pool.live_tables() if penalties is not None else None
+        if tables is None:
+            self.seen[:bs].zero_()
+            return
+        counts = tables.counts.index_select(0, penalties.penalty_indices)
+        if penalties.rows.numel() == bs:
+            torch.ne(counts, 0, out=self.seen[:bs])
+        else:
+            self.seen[:bs].zero_()
+            self.seen[penalties.rows] = counts != 0
+
+    def sample_path(self, **kwargs):
+        from sglang.kernels.ops.speculative.dflash import selector_walk_triton
+
+        return selector_walk_triton(**kwargs, seen=self.seen, presence=self.presence)
+
+
 class _SelectorDraftSampler:
     """Selector decode folded into the draft cuda graph.
 
@@ -458,6 +495,7 @@ class _SelectorDraftSampler:
         sampling_enabled: bool,
         sampling_params_table: SamplingParamsTable,
         acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
+        profile_walk: Optional[_ProfileWalk] = None,
         fused_select: Optional[FusedSelect] = None,
     ):
         self.draft_model = draft_model
@@ -483,6 +521,12 @@ class _SelectorDraftSampler:
         )
         # The verify planner's acceptance feature and confidence, when it
         # schedules a budget.
+        self.walk = profile_walk or self.selector
+        self.head = profile_walk.head if profile_walk else None
+        if self.head is not None:
+            self.confidence_out = torch.empty(
+                (max_bs, gamma), dtype=torch.float32, device=device
+            )
         self.acceptance_estimator = acceptance_estimator
         if acceptance_estimator is not None:
             self.feature_out = torch.empty(
@@ -525,7 +569,7 @@ class _SelectorDraftSampler:
             return
         candidate_ids, scores = _selector_lattice(self.draft_model, hs, block_ids[:, 0])
         # In-graph philox draw: each replay advances the generator and redraws.
-        tokens, q_rows = self.selector.sample_path(
+        tokens, q_rows = self.walk.sample_path(
             candidate_ids=candidate_ids,
             scores=scores,
             uniforms=self.uniforms[:bs].uniform_(),
@@ -535,6 +579,12 @@ class _SelectorDraftSampler:
         self.out[: tokens.numel()].copy_(tokens.reshape(-1))
         self.candidate_out[:bs].copy_(candidate_ids)
         self.q_out[:bs].copy_(q_rows)
+        if self.head is not None:
+            self.confidence_out[:bs].copy_(
+                self.head(
+                    _draft_rows(self.draft_model, hs), block_ids[:, 0], tokens, q_rows
+                )
+            )
         if self.acceptance_estimator is not None:
             _walked_confidence(
                 self.acceptance_estimator,
@@ -1121,14 +1171,27 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     def _init_verify_planner(self) -> None:
         """Confidence-scheduled verify (SGLANG_RAGGED_VERIFY_MODE cap-accept or
-        compact) on DSpark's verify planner and target-verify executor. DFLASH
-        drafts have no confidence head: an online acceptance estimator scores
-        each draft token from the selector row it was drawn from."""
+        compact) on DSpark's verify planner and target-verify executor. Without a frozen
+        profile, estimate acceptance online from the walked selector rows."""
         gamma = int(self.block_size) - 1
         mode = read_ragged_verify_mode()
         self._verify_planner: Optional[DSparkVerifyPlanner] = None
         self._verify_executor: Optional[TargetVerifyExecutor] = None
         self._acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None
+        self._profile_walk = None
+        path = get_spec().speculative_dflash_profile
+        fixed = get_spec().speculative_dflash_fixed_verify
+        if path and (
+            mode is not RaggedVerifyMode.COMPACT
+            or gamma != 15
+            or torch.device(self.device).type != "cuda"
+            or self.draft_model.shift_label
+            or getattr(self.selector, "top_k", None) != 16
+            or megakernel_enabled()
+        ):
+            raise ValueError(
+                "DFlash profiles need compact CUDA D16 with an unshifted top-16 selector and no megakernel."
+            )
         # This step's acceptance feature and confidence of the drafts.
         self._draft_feature: Optional[torch.Tensor] = None
         self._draft_confidence: Optional[torch.Tensor] = None
@@ -1160,6 +1223,15 @@ class DFlashWorkerV2(BaseSpecWorker):
                 f"SGLANG_RAGGED_VERIFY_MODE={mode.value!r} with DFLASH does not "
                 "support attention DP yet; use SGLANG_RAGGED_VERIFY_MODE=static."
             )
+        profile = load_dflash_profile(path) if path else None
+        if profile:
+            self._profile_walk = _ProfileWalk(
+                profile,
+                self.selector,
+                self.device,
+                self.model_runner.model_config.vocab_size,
+                fixed,
+            )
         self._verify_planner = DSparkVerifyPlanner(
             draft_model=self.draft_model,
             gamma=gamma,
@@ -1168,7 +1240,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             tp_rank=get_parallel().tp_rank,
             verify_num_draft_tokens=int(self.block_size),
             tp_sync=self._tp_sync,
-            online_confidence=True,
+            online_confidence=fixed is None,
+            profile=profile,
+            fixed_drafts=fixed,
         )
         if (
             SIMULATE_ACC_LEN > 0
@@ -1187,6 +1261,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             model_runner=self.model_runner,
             tp_sync=self._tp_sync,
         )
+        if profile:
+            return
         self._acceptance_estimator = OnlineAcceptanceEstimator(
             num_positions=gamma,
             device=self.device,
@@ -1232,7 +1308,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     "DFlash2 fused selection disabled: the NVIDIA megakernel serves DFLASH."
                 )
             return None
-        if self._acceptance_estimator is not None:
+        if self._acceptance_estimator is not None or self._profile_walk is not None:
             # The confidence-scheduled verify scores each draft from the selector's lattice
             # scores, which the fused kernels never write out.
             if self._target_tp_rank == 0:
@@ -1805,6 +1881,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 sampling_enabled=self._selector_sampling_enabled,
                 sampling_params_table=sampling_params_table,
                 acceptance_estimator=self._acceptance_estimator,
+                profile_walk=self._profile_walk,
                 fused_select=self._fused_select,
             )
         if self.lilicorr is not None:
@@ -2510,7 +2587,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             candidate_ids, scores = _selector_lattice(
                 draft_model, draft_hidden, anchor_token_ids
             )
-            tokens, q_rows = self.selector.sample_path(
+            walk = self._profile_walk or self.selector
+            tokens, q_rows = walk.sample_path(
                 candidate_ids=candidate_ids,
                 scores=scores,
                 uniforms=uniforms,
@@ -2519,6 +2597,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
         if self._selector_sampling_enabled and not sampling_info.facts.all_greedy:
             self._selector_sample = (candidate_ids, q_rows)
+        if self._profile_walk and self._profile_walk.head:
+            self._draft_confidence = self._profile_walk.head(
+                _draft_rows(draft_model, draft_hidden), anchor_token_ids, tokens, q_rows
+            )
         if self._acceptance_estimator is not None:
             self._draft_feature, self._draft_confidence = _walked_confidence(
                 self._acceptance_estimator,
@@ -4309,6 +4391,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         ):
             self._selector_sample = None
             self._draft_feature = self._draft_confidence = None
+        if self._profile_walk:
+            self._profile_walk.prepare(bs, batch.sampling_info.penalties)
         if self._draft_sampler is not None:
             # Consumed by the in-graph sample; must run before the replay.
             self._draft_sampler.prepare_step(bs=bs, sampling_info=batch.sampling_info)
@@ -4414,6 +4498,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             ].view(bs, int(self.block_size) - 1)
             if self._acceptance_estimator is not None:
                 self._draft_feature = self._draft_sampler.feature_out[:bs]
+            if self._acceptance_estimator is not None or (
+                self._profile_walk and self._profile_walk.head
+            ):
                 self._draft_confidence = self._draft_sampler.confidence_out[:bs]
             if (
                 self.selector is not None

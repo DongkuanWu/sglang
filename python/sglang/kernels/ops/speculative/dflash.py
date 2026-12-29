@@ -488,6 +488,9 @@ def _selector_walk_kernel(
     greedy_ptr,
     tokens_ptr,
     q_ptr,
+    seen_ptr,
+    presence: tl.constexpr,
+    vocab: tl.constexpr,
     slots: tl.constexpr,
     top_k: tl.constexpr,
 ):
@@ -498,11 +501,23 @@ def _selector_walk_kernel(
     temperature = tl.load(temperatures_ptr + row)
     greedy = tl.load(greedy_ptr + row) != 0
     previous = 0
+    if presence > 0:
+        # The committed counts include the anchor. Keep this proposal local.
+        prefix = tl.full((top_k,), -1, tl.int32)
     for slot in range(slots):
         base = (row * slots + slot) * top_k
         scores = tl.load(scores_ptr + (base + previous) * top_k + offsets).to(
             tl.float32
         )
+        if presence > 0:
+            ids = tl.load(candidate_ptr + base + offsets).to(tl.int32)
+            seen = tl.load(
+                seen_ptr + row * vocab + ids, mask=(ids >= 0) & (ids < vocab), other=0
+            )
+            repeated = (
+                tl.sum((ids[:, None] == prefix[None, :]).to(tl.int32), axis=1) > 0
+            )
+            scores -= tl.where((seen != 0) | repeated, presence, 0.0)
         if greedy:
             # Same pick as torch.argmax: the first NaN if any, else the first max.
             is_nan = scores != scores
@@ -521,7 +536,10 @@ def _selector_walk_kernel(
             )
             index = tl.minimum(index, top_k - 1)
         tl.store(q_ptr + base + offsets, probabilities)
-        tl.store(tokens_ptr + row * slots + slot, tl.load(candidate_ptr + base + index))
+        chosen = tl.load(candidate_ptr + base + index)
+        tl.store(tokens_ptr + row * slots + slot, chosen)
+        if presence > 0:
+            prefix = tl.where(offsets == slot, chosen.to(tl.int32), prefix)
         previous = index
 
 
@@ -532,8 +550,19 @@ def selector_walk_triton(
     uniforms,
     temperatures,
     greedy_mask,
+    seen=None,
+    presence=0.0,
 ):
     batch, slots, top_k = candidate_ids.shape
+    if presence and (
+        slots > top_k
+        or seen is None
+        or seen.shape[0] < batch
+        or not seen.is_contiguous()
+    ):
+        raise ValueError(
+            "Presence-aware selector walk needs a contiguous history row per request and slots <= top_k."
+        )
     tokens = torch.empty((batch, slots), dtype=torch.int64, device=scores.device)
     q_rows = torch.empty(
         (batch, slots, top_k), dtype=torch.float32, device=scores.device
@@ -546,6 +575,9 @@ def selector_walk_triton(
         greedy_mask.contiguous(),
         tokens,
         q_rows,
+        seen,
+        presence=presence,
+        vocab=seen.shape[1] if seen is not None else 0,
         slots=slots,
         top_k=top_k,
         num_warps=1,
