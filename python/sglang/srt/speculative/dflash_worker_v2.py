@@ -452,7 +452,7 @@ class _ProfileWalk:
         self.head = None if fixed else DFlashAcceptanceHead(profile, selector, device)
         # The penalty pool can grow and change address after graph capture.
         self.seen = (
-            torch.zeros((64, vocab_size), dtype=torch.bool, device=device)
+            torch.zeros((profile.capacity, vocab_size), dtype=torch.bool, device=device)
             if self.presence
             else None
         )
@@ -1179,6 +1179,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._verify_executor: Optional[TargetVerifyExecutor] = None
         self._acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None
         self._profile_walk = None
+        self._sweep = None
         self._packed_postprocess = get_spec().speculative_dflash_packed_postprocess
         path = get_spec().speculative_dflash_profile
         fixed = get_spec().speculative_dflash_fixed_verify
@@ -1263,6 +1264,21 @@ class DFlashWorkerV2(BaseSpecWorker):
             tp_sync=self._tp_sync,
         )
         if profile:
+            if profile.sweep_batches is not None:
+                from sglang.srt.speculative.dspark_components.dflash_sweep import (
+                    DFlashSweep,
+                )
+
+                if fixed is not None or not self._packed_postprocess:
+                    raise ValueError("Calibration requires packed dynamic verification")
+                self._sweep = DFlashSweep(
+                    path=path,
+                    batches=profile.sweep_batches,
+                    grid=profile.graph_tokens,
+                    rank=get_parallel().tp_rank,
+                )
+                # A sweep has no fitted prices. Verify all during admission and drain.
+                self._verify_planner.set_forced_budget_frac(1.0)
             return
         self._acceptance_estimator = OnlineAcceptanceEstimator(
             num_positions=gamma,
@@ -4176,6 +4192,8 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         bs = len(batch.seq_lens)
         device = self.device
+        if self._sweep is not None:
+            self._sweep.begin(batch.reqs)
         self._info_dumper.begin_step()
 
         # --- 1) Draft a fixed block with the draft model.
@@ -4738,6 +4756,14 @@ class DFlashWorkerV2(BaseSpecWorker):
             kv_weight_version_record = target_out.kv_weight_version_record
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
+        if self._sweep is not None and self._sweep.current is not None:
+            self._sweep.observe(
+                runner=self.model_runner.decode_cuda_graph_runner,
+                layout=layout,
+                replayed=can_run_cuda_graph,
+                confidence=confidence,
+                packed=packed_indptr is not None,
+            )
         target_lp = self._target_logits_processor
         # Deferred vocab shard: the accept reads its argmax only, or its top-k
         # support (sparse verify), or the gather finishes.
@@ -4998,6 +5024,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             prefix_lens=prefix_lens,
             req_pool_indices=batch.req_pool_indices,
         )
+        if self._sweep is not None and self._sweep.current is not None:
+            verify_token_budget = self._sweep.budget()
         layout = self._verify_planner.schedule_layout(
             req_pool_indices=batch.req_pool_indices,
             prefix_lens=prefix_lens,

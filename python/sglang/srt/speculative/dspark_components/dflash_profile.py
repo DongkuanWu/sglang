@@ -15,7 +15,7 @@ class DFlashProfile:
 
     def __init__(self, path: str):
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-        self.head_path = Path(path).parent / data["head"]
+        self.head_path = (Path(path).parent / data["head"]).resolve()
         interpolate = data.get("interpolate", False)
         self.presence_penalty = float(data["presence_penalty"])
         if not 0 <= self.presence_penalty <= 2:
@@ -23,24 +23,39 @@ class DFlashProfile:
         self.graph_tokens = data["graph_tokens"]
         if (
             not self.graph_tokens
-            or any(type(t) != int or t <= 0 for t in self.graph_tokens)
+            or any(type(t) is not int or t <= 0 for t in self.graph_tokens)
             or self.graph_tokens != sorted(set(self.graph_tokens))
-            or self.graph_tokens[-1] != 1024
+            or self.graph_tokens[-1] not in (1024, 1280)
         ):
-            raise ValueError("Expected sorted, unique graph capacities ending at 1024.")
+            raise ValueError("Expected unique sorted D16 tiers ending at 1024 or 1280.")
+        self.capacity = self.graph_tokens[-1] // 16
+        self.sweep_batches = data.get("sweep_batches")
+        if self.sweep_batches is not None:
+            if not self.sweep_batches or "step_ms" in data:
+                raise ValueError(
+                    "Calibration and frozen pricing are mutually exclusive"
+                )
+            return
         rows = {
             int(b): {int(t): float(ms) for t, ms in row.items()}
             for b, row in data["step_ms"].items()
         }
-        if not rows or not all(1 <= b <= 64 for b in rows):
-            raise ValueError("Expected measured batch sizes in [1, 64].")
+        if not rows or not all(1 <= b <= self.capacity for b in rows):
+            raise ValueError("Measurement outside profile capacity.")
         for b, row in rows.items():
-            if row.keys() != self._tiers(b).keys() or not all(
-                math.isfinite(ms) and ms > 0 for ms in row.values()
+            expected = self._tiers(b).keys()
+            # Removing a graph from a measured union can change the final tier.
+            # Price that endpoint only from observations of its own physical T.
+            sparse = interpolate and data.get("subset_of_sweep", False)
+            if (
+                not row
+                or not row.keys() <= expected
+                or (not sparse and row.keys() != expected)
+                or not all(math.isfinite(ms) and ms > 0 for ms in row.values())
             ):
                 raise ValueError(f"Invalid or incomplete DFlash step costs for B={b}.")
         self.budgets = {}
-        for b in range(1, 65):
+        for b in range(1, self.capacity + 1):
             times = []
             tiers = self._tiers(b)
             for t in tiers:
@@ -74,7 +89,9 @@ class DFlashProfile:
         """Choose draft count from lagged rows. Current rows decide placement."""
         b, gamma = survival.shape
         if gamma != 15 or b not in self.budgets:
-            raise ValueError(f"Expected 1–64 D16 rows, got {survival.shape}.")
+            raise ValueError(
+                f"Expected 1–{self.capacity} D16 rows, got {survival.shape}."
+            )
         budgets, seconds = self.budgets[b]
         ranked = survival.flatten().sort(descending=True).values
         gain = F.pad(ranked.cumsum(0, dtype=torch.float64), (1, 0))

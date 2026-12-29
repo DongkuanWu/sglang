@@ -773,11 +773,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 load_dflash_profile,
             )
 
-            if self.captured_req_width != 16 or self.max_bs != 64:
+            profile = load_dflash_profile(path)
+            if self.captured_req_width != 16 or self.max_bs != profile.capacity:
                 raise ValueError(
-                    "The DFlash2 profile requires D16 and a maximum capture batch of 64."
+                    f"Expected D16 with capture capacity {profile.capacity}."
                 )
-            return list(load_dflash_profile(path).graph_tokens)
+            return list(profile.graph_tokens)
         buckets = sorted({bs * self.captured_req_width for bs in self.capture_bs})
         assert buckets and buckets[0] > 0, f"{buckets=}"
         return buckets

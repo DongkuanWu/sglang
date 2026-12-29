@@ -228,8 +228,8 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
     from sglang.srt.speculative.spec_registry import CustomSpecAlgo
 
-    if cfg.speculative_dflash_profile and (cfg.max_running_requests or 0) > 64:
-        raise ValueError("The DFlash D16 profile covers at most 64 running requests.")
+    if cfg.speculative_dflash_profile and (cfg.max_running_requests or 0) > 80:
+        raise ValueError("The DFlash D16 profile covers at most 80 running requests.")
     if cfg.speculative_dflash_packed_postprocess and not cfg.speculative_dflash_profile:
         raise ValueError(
             "Packed DFlash postprocessing requires --speculative-dflash-profile"

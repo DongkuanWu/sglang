@@ -5,11 +5,15 @@ import asyncio
 import hashlib
 import itertools
 import json
+import math
 import time
 from collections import Counter
 from pathlib import Path
 
 import aiohttp
+
+# Each target lasts 120 s. Downshifts stop admissions until old requests finish.
+WAVE = (8, 32, 73, 80, 37, 13, 4, 1, 2, 16, 64, 80, 13, 37, 8)
 
 
 def load_pool(path):
@@ -64,17 +68,22 @@ async def run(args):
         profile = Path(server["speculative_dflash_profile"])
         cfg = json.loads(profile.read_text(encoding="utf-8"))
         backend = cfg.get("backend", "humming")
+        capacity = cfg["graph_tokens"][-1] // 16
+        if args.concurrency > capacity:
+            raise ValueError(
+                f"Requested concurrency exceeds service capacity {capacity}"
+            )
         expected = {
             "tp_size": 4,
             "ep_size": 4,
-            "max_running_requests": 64,
+            "max_running_requests": capacity,
             "speculative_algorithm": "DFLASH",
             "speculative_num_draft_tokens": 16,
             "moe_runner_backend": backend,
             "speculative_dflash_fixed_verify": 5 if args.mode == "fixed5" else None,
         }
         if backend == "flashinfer_mxfp4":
-            expected["flashinfer_mxfp4_moe_precision"] = "fp8"
+            expected["flashinfer_mxfp4_moe_precision"] = cfg.get("precision", "fp8")
         for key, value in expected.items():
             if key not in server or server[key] != value:
                 raise RuntimeError(
@@ -88,7 +97,14 @@ async def run(args):
         stop = end + args.tail
         totals = [0] * 4
         finishes = Counter()
+        latencies = []
         active = 0
+        targets = WAVE if getattr(args, "wave", False) else (args.concurrency,)
+        period = args.seconds / len(targets)
+        target = targets[0]
+        admitted = asyncio.Event()
+        segments = [0] * len(targets)
+        load_areas = [0.0] * len(targets)
         load_seconds = full_seconds = 0.0
         last_change = start
 
@@ -96,13 +112,35 @@ async def run(args):
             nonlocal active, load_seconds, full_seconds, last_change
             now = min(max(time.monotonic(), start), end)
             load_seconds += active * (now - last_change)
-            if active == args.concurrency:
-                full_seconds += now - last_change
+            cursor = last_change
+            while cursor < now:
+                index = min(int((cursor - start) / period), len(targets) - 1)
+                boundary = min(now, start + (index + 1) * period)
+                if boundary <= cursor:
+                    boundary = now
+                load_areas[index] += active * (boundary - cursor)
+                if active == targets[index]:
+                    full_seconds += boundary - cursor
+                cursor = boundary
             active += delta
             last_change = now
+            if active < target:
+                admitted.set()
+
+        async def update_target():
+            nonlocal target
+            for i, count in enumerate(targets[1:], 1):
+                await asyncio.sleep(max(0, start + i * period - time.monotonic()))
+                change_load(0)
+                target = count
+                admitted.set()
 
         async def worker():
             while time.monotonic() < stop:
+                if active >= target:
+                    admitted.clear()
+                    await admitted.wait()
+                    continue
                 ids, limit = next(jobs)
                 body = {
                     "input_ids": ids,
@@ -118,6 +156,7 @@ async def run(args):
                 }
                 prev = (0, 0, 0, 0)
                 finished = False
+                sent = time.monotonic()
                 change_load(1)
                 try:
                     async with session.post(base + "/generate", json=body) as response:
@@ -138,10 +177,14 @@ async def run(args):
                             if any(x < y for x, y in zip(current, prev)):
                                 raise RuntimeError("Non-monotonic streaming counters")
                             if start <= now < end:
+                                segments[int((now - start) / period)] += (
+                                    current[0] - prev[0]
+                                )
                                 for i, (x, y) in enumerate(zip(current, prev)):
                                     totals[i] += x - y
                                 if finish:
                                     finishes[finish["type"]] += 1
+                                    latencies.append(now - sent)
                             prev = current
                             if finish:
                                 finished = True
@@ -169,6 +212,8 @@ async def run(args):
                 await asyncio.sleep(args.load_interval)
 
         tasks = [asyncio.create_task(worker()) for _ in range(args.concurrency)]
+        if len(targets) > 1:
+            tasks.append(asyncio.create_task(update_target()))
         if args.load_interval:
             tasks.append(asyncio.create_task(sample_load()))
         try:
@@ -196,11 +241,18 @@ async def run(args):
     return {
         "mode": args.mode,
         "pp": args.pp,
+        "menu": cfg.get("menu"),
+        "sweep_id": cfg.get("sweep_id"),
         "profile": profile.name,
         "cost_id": hashlib.blake2s(
             json.dumps(cfg, sort_keys=True).encode()
         ).hexdigest(),
         "backend": backend,
+        "precision": expected.get("flashinfer_mxfp4_moe_precision"),
+        "capacity": capacity,
+        "completion_p95_s": sorted(latencies)[math.ceil(0.95 * len(latencies)) - 1]
+        if latencies
+        else None,
         "marlin_mode": server["marlin_mxfp4_ep_mode"] if backend == "marlin" else None,
         "graph_tokens": cfg["graph_tokens"],
         "packed_requested": server["speculative_dflash_packed_postprocess"],
@@ -208,6 +260,17 @@ async def run(args):
         "workload": hashlib.blake2s(json.dumps(pool).encode()).hexdigest(),
         "pool_size": len(pool),
         "concurrency": args.concurrency,
+        "targets": list(targets),
+        "segments": [
+            dict(
+                target=n,
+                seconds=period,
+                output_tokens=out,
+                tps=out / period,
+                avg_clients=area / period,
+            )
+            for n, out, area in zip(targets, segments, load_areas)
+        ],
         "avg_concurrency": load_seconds / args.seconds,
         "load_interval": args.load_interval,
         "scheduler_samples": samples,
@@ -235,7 +298,13 @@ def main():
     parser.add_argument("--mode", choices=["fixed5", "dynamic"], required=True)
     parser.add_argument("--pp", type=float, choices=[0, 1.5], required=True)
     parser.add_argument("--url", default="http://127.0.0.1:30000")
-    parser.add_argument("--concurrency", type=int, choices=range(1, 65), default=64)
+    load = parser.add_mutually_exclusive_group()
+    load.add_argument("--concurrency", type=int, choices=range(1, 81), default=64)
+    load.add_argument(
+        "--wave",
+        action="store_true",
+        help="Run 15 consecutive load targets on the same capacity-80 service.",
+    )
     parser.add_argument("--warmup", type=int, default=180)
     parser.add_argument("--seconds", type=int, default=1800)
     parser.add_argument("--tail", type=int, default=30)
@@ -246,6 +315,10 @@ def main():
         help="Poll /v1/loads every N seconds (0 disables).",
     )
     args = parser.parse_args()
+    if args.wave:
+        args.concurrency = max(WAVE)
+        if args.seconds != 1800:
+            parser.error("--wave requires 15 x 120 seconds")
     if min(args.warmup, args.tail, args.load_interval) < 0 or args.seconds < 1:
         parser.error(
             "Expected nonnegative warmup, tail and load interval and positive duration"
