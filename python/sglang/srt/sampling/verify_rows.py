@@ -42,6 +42,9 @@ class VerifyRows(msgspec.Struct, frozen=True):
     custom_mask: Optional[torch.Tensor]
     # `custom_mask` has the FULL_MASK layout, prefix columns included.
     full_mask: bool
+    # For packed chains, the target rows of request i are [ptr[i], ptr[i+1]).
+    # Draft ids retain their full block stride.
+    packed_indptr: Optional[torch.Tensor] = None
 
     @classmethod
     def tree(cls, verify_input: _TreeVerifyInput, *, full_mask: bool) -> VerifyRows:
@@ -58,7 +61,11 @@ class VerifyRows(msgspec.Struct, frozen=True):
 
     @classmethod
     def block(
-        cls, draft_tokens: torch.Tensor, positions: Optional[torch.Tensor] = None
+        cls,
+        draft_tokens: torch.Tensor,
+        positions: Optional[torch.Tensor] = None,
+        *,
+        packed_indptr: Optional[torch.Tensor] = None,
     ) -> VerifyRows:
         return cls(
             draft_tokens=draft_tokens,
@@ -67,6 +74,7 @@ class VerifyRows(msgspec.Struct, frozen=True):
             next_sibling=None,
             custom_mask=None,
             full_mask=False,
+            packed_indptr=packed_indptr,
         )
 
     @property

@@ -61,25 +61,26 @@ async def run(args):
     async with aiohttp.ClientSession(timeout=timeout, raise_for_status=True) as session:
         async with session.get(base + "/server_info") as response:
             server = await response.json()
+        profile = Path(server["speculative_dflash_profile"])
+        cfg = json.loads(profile.read_text(encoding="utf-8"))
+        backend = cfg.get("backend", "humming")
         expected = {
             "tp_size": 4,
             "ep_size": 4,
             "max_running_requests": 64,
             "speculative_algorithm": "DFLASH",
             "speculative_num_draft_tokens": 16,
-            "moe_runner_backend": "humming",
+            "moe_runner_backend": backend,
             "speculative_dflash_fixed_verify": 5 if args.mode == "fixed5" else None,
         }
+        if backend == "flashinfer_mxfp4":
+            expected["flashinfer_mxfp4_moe_precision"] = "fp8"
         for key, value in expected.items():
             if key not in server or server[key] != value:
                 raise RuntimeError(
                     f"Server {key}={server.get(key)!r}, expected {value!r}"
                 )
-        profile = Path(server["speculative_dflash_profile"])
-        if (
-            json.loads(profile.read_text(encoding="utf-8"))["presence_penalty"]
-            != args.pp
-        ):
+        if cfg["presence_penalty"] != args.pp:
             raise RuntimeError("Draft and target presence penalties differ")
 
         start = time.monotonic() + args.warmup
@@ -88,13 +89,15 @@ async def run(args):
         totals = [0] * 4
         finishes = Counter()
         active = 0
-        load_seconds = 0.0
+        load_seconds = full_seconds = 0.0
         last_change = start
 
         def change_load(delta):
-            nonlocal active, load_seconds, last_change
+            nonlocal active, load_seconds, full_seconds, last_change
             now = min(max(time.monotonic(), start), end)
             load_seconds += active * (now - last_change)
+            if active == args.concurrency:
+                full_seconds += now - last_change
             active += delta
             last_change = now
 
@@ -149,7 +152,25 @@ async def run(args):
                 finally:
                     change_load(-1)
 
+        running = Counter()
+        waiting = 0
+
+        async def sample_load():
+            nonlocal waiting
+            await asyncio.sleep(max(0, start - time.monotonic()))
+            while time.monotonic() < end:
+                async with session.get(base + "/v1/loads?include=core") as response:
+                    # TP4/EP4 is one scheduler, not four independent clients.
+                    (snapshot,) = (await response.json())["loads"]
+                if time.monotonic() >= end:
+                    break
+                running[snapshot["num_running_reqs"]] += 1
+                waiting += snapshot["num_waiting_reqs"]
+                await asyncio.sleep(args.load_interval)
+
         tasks = [asyncio.create_task(worker()) for _ in range(args.concurrency)]
+        if args.load_interval:
+            tasks.append(asyncio.create_task(sample_load()))
         try:
             done, _ = await asyncio.wait(
                 tasks,
@@ -166,6 +187,9 @@ async def run(args):
             if isinstance(result, Exception):
                 raise result
 
+    samples = sum(running.values())
+    if args.load_interval and not samples:
+        raise RuntimeError("No scheduler load samples in the measurement window")
     tokens, calls, drafts, correct = totals
     if not calls or not tokens or (args.mode == "fixed5" and drafts != 5 * calls):
         raise RuntimeError(f"Invalid window counters: {totals}")
@@ -173,10 +197,25 @@ async def run(args):
         "mode": args.mode,
         "pp": args.pp,
         "profile": profile.name,
+        "cost_id": hashlib.blake2s(
+            json.dumps(cfg, sort_keys=True).encode()
+        ).hexdigest(),
+        "backend": backend,
+        "marlin_mode": server["marlin_mxfp4_ep_mode"] if backend == "marlin" else None,
+        "graph_tokens": cfg["graph_tokens"],
+        "packed_requested": server["speculative_dflash_packed_postprocess"],
+        "full_client_fraction": full_seconds / args.seconds,
         "workload": hashlib.blake2s(json.dumps(pool).encode()).hexdigest(),
         "pool_size": len(pool),
         "concurrency": args.concurrency,
         "avg_concurrency": load_seconds / args.seconds,
+        "load_interval": args.load_interval,
+        "scheduler_samples": samples,
+        "running_histogram": dict(sorted(running.items())),
+        "avg_running": sum(n * f for n, f in running.items()) / samples
+        if samples
+        else None,
+        "avg_waiting": waiting / samples if samples else None,
         "warmup": args.warmup,
         "seconds": args.seconds,
         "tail": args.tail,
@@ -200,9 +239,17 @@ def main():
     parser.add_argument("--warmup", type=int, default=180)
     parser.add_argument("--seconds", type=int, default=1800)
     parser.add_argument("--tail", type=int, default=30)
+    parser.add_argument(
+        "--load-interval",
+        type=int,
+        default=0,
+        help="Poll /v1/loads every N seconds (0 disables).",
+    )
     args = parser.parse_args()
-    if min(args.warmup, args.tail) < 0 or args.seconds < 1:
-        parser.error("Expected nonnegative warmup and tail and positive duration")
+    if min(args.warmup, args.tail, args.load_interval) < 0 or args.seconds < 1:
+        parser.error(
+            "Expected nonnegative warmup, tail and load interval and positive duration"
+        )
     print(json.dumps(asyncio.run(run(args)), indent=2))
 
 

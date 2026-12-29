@@ -26,6 +26,7 @@ def main():
         i, ms = sample["pass"], sample["step_ms"]
         if (
             sample["pp"] != cfg["presence_penalty"]
+            or sample.get("backend", cfg.get("backend")) != cfg.get("backend")
             or key not in cells
             or i not in (0, 1, 2)
             or not math.isfinite(ms)

@@ -230,6 +230,10 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
 
     if cfg.speculative_dflash_profile and (cfg.max_running_requests or 0) > 64:
         raise ValueError("The DFlash D16 profile covers at most 64 running requests.")
+    if cfg.speculative_dflash_packed_postprocess and not cfg.speculative_dflash_profile:
+        raise ValueError(
+            "Packed DFlash postprocessing requires --speculative-dflash-profile"
+        )
     fixed = cfg.speculative_dflash_fixed_verify
     if fixed is not None and (
         not cfg.speculative_dflash_profile or not 1 <= fixed <= 15

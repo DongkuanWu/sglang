@@ -1083,6 +1083,11 @@ class ExecMoe(msgspec.Struct):
         Optional[bool],
         Arg(no_cli=True),
     ] = None
+    marlin_mxfp4_ep_mode: A[
+        Literal["global", "local", "k_aligned"],
+        "SM90 MXFP4 Marlin EP only. Size M tiles by global (default) or local expert count. "
+        "k_aligned uses global sizing with whole K sweeps per CTA for comparison.",
+    ] = "global"
     flashinfer_mxfp4_moe_precision: A[
         Literal["default", "bf16", "fp8"],
         "Choose the computation precision of flashinfer mxfp4 moe. "

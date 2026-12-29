@@ -1,6 +1,6 @@
 # DFlash2 + DSpark 在 H800 上的动态验证长度
 
-这组实验比较两种验证策略。两组均由 DFlash2 生成一个宽度为 16 的块（1 个锚点和 15 个草稿），目标模型使用独立 Humming W4A8。固定组每条请求验证前 5 个草稿。动态组根据预测的接受概率和离线实测耗时选择总预算，再把验证位置分给各请求。配置文件默认关闭，普通 SGLang 启动命令无需改动。
+这组实验比较两种验证策略。两组均由 DFlash2 生成一个宽度为 16 的块（1 个锚点和 15 个草稿），目标模型默认使用独立 Humming W4A8，可切换至 Marlin 或 FlashInfer。固定组每条请求验证前 5 个草稿。动态组根据预测的接受概率和离线实测耗时选择总预算，再把验证位置分给各请求。配置文件默认关闭，普通 SGLang 启动命令无需改动。
 
 **复现前提**
 
@@ -19,7 +19,39 @@
 
 每对同节点、固定组先运行，各一次。不同 PP 的节点、预测头和成本表均有变化。两对收益只能在各自组内解释。这里测量固定负载下的输出速率，未衡量自然结束时延或生成质量。
 
-本分支沿用新版 SGLang 的 compact target verify 和拒绝采样接口。旧实验动态组在采样时保持目标概率行紧凑排列，新版在验证后会还原到块布局。草稿历史也改用新版 penalty pool。服务端与客户端版本、内核、流式计数边界均有差异，**尚未在本分支复测上表数值**。
+本分支动态组默认对有效目标行做紧凑后处理，固定组默认采用稠密后处理。两组均使用新版 SGLang penalty pool 和验证器。内核版本、采样实现和流式计数边界有差异，**尚未在本分支复测表中吞吐**。
+
+### 1.1 自动选图能否替代人工选图
+
+在同机独立测量的 Marlin、CUTLASS 和 FlashInfer Humming 上，按两种 PP、持续 32 和 64 并发得到 12 个场景。自动选择 18–22 档，12/12 达到人工 38 档吞吐的 99% 以上。按场景等权，自动相对人工在 32 并发下为 +0.54%，64 并发下为 −0.27%，合计 +0.14%。相对原生 20 档动态搜索，合计为 −0.06%。换机直接复用图档和成本后，11/12 达到 99%。
+
+自动选图能省去手工维护图档。每轮选择总预算仍需要比较各图档的整轮耗时。扫描数据可再生成这些成本，长期保存每份运行时 JSON 是可选的。独立 indexed Humming 没有纳入这 12 组，仓库保留其人工参考表。第 5 节介绍如何用本机扫描替换参考值。
+
+### 1.2 两条 Humming 路径
+
+| 启动器 `--backend` | 目标模型执行方式 | 随附参考图档 |
+|---|---|---|
+| `humming`（默认） | 复用 SGLang Humming runner，调用 humming-kernels 的 indexed W4A8，按 EP 本地预计路由量选核 | 独立 Humming 人工 38 档 |
+| `flashinfer` | `flashinfer_mxfp4` 的 FP8 激活路径，由 FlashInfer 选择 MoE 实现及内核 | FlashInfer 历史自动或人工档 |
+| `marlin` | MXFP4 Marlin W4A16，默认使用全局专家数估算工作量 | Marlin 历史自动或人工档 |
+
+目标检查点已打包 MXFP4 专家权重及每 32 个权重的 E8M0 缩放。上游 Humming 适配器原有入口接收 FP8 权重再转换，本分支在同一个 `Mxfp4HummingMoEMethod` 中增加直接读取已量化权重的入口。两种输入共享 Humming 的准备和执行接口。`--speculative-moe-runner-backend` 是草稿侧选项，与表中的目标侧选项分开。
+
+旧版 FlashInfer 0.6.18 的 Humming 路径也使用 W4A8。持续 64、双侧 PP=0 时，动态组只改 240 和 256 两个高频图档的选核，吞吐从 5,189.00 升到 6,322.51 token/s（+21.84%）。另一次同机固定 5 实验，FlashInfer 默认和换核后分别为 4,106.37 和 5,651.15，独立 Humming 为 5,560.57 token/s。可见旧版选核能解释大部分差距。这里保留新版 FlashInfer 自己的派发逻辑，未硬编码旧内核编号。复测时需核对实际命中的内核。
+
+### 1.3 Marlin 和紧凑后处理
+
+以下为旧服务的 H800 四卡、PP=0、持续 64、人工 38 档消融。每种实现按正反序各测一次，每次 900 秒。吞吐按总输出除总时间，增幅按两次配对相对变化等权。
+
+| `--marlin-mode` | 归约与工作量估计 | 固定 5 token/s | 较上一步 | 动态 token/s | 较上一步 |
+|---|---|---:|---:|---:|---:|
+| `local` | D72，用 EP 本地专家数估算 | 3,825.81 | — | 4,373.58 | — |
+| `global` | D288，用全局专家数估算 | 4,346.37 | +13.61% | 5,069.74 | +15.92% |
+| `k_aligned` | D288，额外将工作条带对齐完整 K 维归约 | 4,212.02 | −3.09% | 5,012.45 | −1.13% |
+
+上游已具备全局专家数估算，默认沿用。切换估计口径不会改变 EP4 真实的每卡 72 个专家。K 对齐仅供消融。复测时给两组都加 `--backend marlin --graphs manual` 和相同的 `--marlin-mode`。
+
+紧凑后处理按每条请求的有效行偏移，从目标模型输出直接执行逐位置惩罚和拒绝采样，避免把短前缀的目标 logits 扩回 16 行。草稿提议分布保留 D16 布局。历史六组动态对照全部提高，平均 +7.47%。需要单独比较调度算法时，两组显式指定相同的 `--postprocess dense` 或 `--postprocess packed`。当前紧凑实现覆盖普通 T=1 全分布采样，遇到返回 logprob、贪心、截断采样等不支持的条件时沿用稠密路径。压测中的 `packed_requested` 只记录开关。
 
 ## 2. 环境与输入
 
@@ -30,7 +62,7 @@
 | 目标 | MOPD14.3 iter64，InfixV1ForCausalLM，42 层，隐藏维 4096，词表 129280 | 需提供兼容的 SGLang 模型适配包、模型配置和权重 |
 | 专家 | 288 个，top-13，EP4 每卡 72 个，FFN 1408，MXFP4 g32 | gate/up 分开存放，E2M1 低位优先，uint8 E8M0 缩放，FP8 E4M3 激活，BF16 输出 |
 | 草稿 | DFlash2 step60000，D16，未移位，top-16 selector，投影秩 512 | 相同草稿模型与词表，selector 投影不量化 |
-| 服务 | T=1，top-p=1，种子 7234，96K 上下文，不限制总预算为固定值 | 38 档 CUDA Graph，最大 64 并发，KV 上限 1,835,008，预填补位阈值 4 |
+| 服务 | T=1，top-p=1，种子 7234，96K 上下文，不限制总预算为固定值 | 按后端和扫描结果捕获 CUDA Graph，最大 64 并发，KV 上限 1,835,008，预填补位阈值 4 |
 
 在已安装 NVIDIA 驱动、CUDA 工具链和编译工具的 Linux 主机上，从仓库根目录运行。使用独立虚拟环境，避免把旧引擎的包版本覆盖到新分支。
 
@@ -82,17 +114,19 @@ python continuous.py pool.jsonl --mode fixed5 --pp 1.5 \
 
 | 服务参数，追加到 `python launch.py --target "$TARGET" --draft "$DRAFT"` | 压测命令 |
 |---|---|
-| `--mode fixed5 --pp 0` | `python continuous.py pool.jsonl --mode fixed5 --pp 0 > fixed0.json` |
-| `--mode dynamic --pp 0` | `python continuous.py pool.jsonl --mode dynamic --pp 0 > dynamic0.json` |
-| `--mode fixed5 --pp 1.5` | `python continuous.py pool.jsonl --mode fixed5 --pp 1.5 > fixed15.json` |
-| `--mode dynamic --pp 1.5` | `python continuous.py pool.jsonl --mode dynamic --pp 1.5 > dynamic15.json` |
+| `--mode fixed5 --pp 0` | `python continuous.py pool.jsonl --mode fixed5 --pp 0 --load-interval 1 > fixed0.json` |
+| `--mode dynamic --pp 0` | `python continuous.py pool.jsonl --mode dynamic --pp 0 --load-interval 1 > dynamic0.json` |
+| `--mode fixed5 --pp 1.5` | `python continuous.py pool.jsonl --mode fixed5 --pp 1.5 --load-interval 1 > fixed15.json` |
+| `--mode dynamic --pp 1.5` | `python continuous.py pool.jsonl --mode dynamic --pp 1.5 --load-interval 1 > dynamic15.json` |
 
 ```bash
 python compare.py fixed0.json dynamic0.json
 python compare.py fixed15.json dynamic15.json
 ```
 
-- 64 个客户端槽共享一个有序循环队列，完成即补。忽略 EOS，按每题上限结束。实际解码批大小可低于 64。
+- 64 个客户端槽共享一个有序循环队列，完成即补。忽略 EOS，按每题上限结束。实际解码批大小可低于 64。可用 `--concurrency 32` 在相同服务上测持续 32。配对时固定并发。
+- `avg_concurrency` 和 `full_client_fraction` 分别是按时间加权的客户端平均并发、客户端满载时间占比。`--load-interval 1` 在正式窗口每秒读取一次 `/v1/loads`，`avg_running`、`avg_waiting` 和 `running_histogram` 分别反映调度器运行数均值、排队数均值和运行数分布。这些是定时快照，无法给出逐轮精确解码批大小。默认不采样，比较两组时保持相同采样频率。
+- 两组都在服务所在机器上压测。`--concurrency 64 --warmup 180 --seconds 1800 --tail 30` 为脚本默认参数。可用 [continuous.py](continuous.py) 和 [compare.py](compare.py) 生成和比对窗口。
 - 预热 180 秒，正式窗口 1,800 秒，继续供压 30 秒后取消剩余请求。无独立的 64 题长校准。预热和收尾不计入吞吐。
 - 对每个流的累计输出、验证轮数、已验证位置和接受草稿数取增量，按事件到达客户端的单调时钟计入窗口，包含跨窗口请求。流式间隔为 16，边界处有分块和网络延迟误差。发生回撤、非长度终止或计数缺失时压测报错。
 - 吞吐为窗口输出除以窗口秒数，提升为同 PP 动态吞吐除以固定组吞吐再减 1。比较脚本会核对题池顺序、协议与版本。建议交替运行顺序并重复多次以估计波动。
@@ -119,13 +153,46 @@ $$
 | 预测头接入与两轮流水线 | [dflash_worker_v2.py](../../python/sglang/srt/speculative/dflash_worker_v2.py)、[dspark_planner.py](../../python/sglang/srt/speculative/dspark_components/dspark_planner.py) |
 | 草稿 PP 和实际提议分布 | [dflash.py](../../python/sglang/kernels/ops/speculative/dflash.py) |
 | 图档捕获 | [decode_cuda_graph_runner.py](../../python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py) |
-| 原生 Humming 权重准备和 EP 本地工作量 | [mxfp4.py](../../python/sglang/srt/layers/quantization/mxfp4.py)、[humming.py](../../python/sglang/srt/layers/moe/moe_runner/humming.py) |
+| Marlin 专家规模与归约 | [fused_marlin_moe.py](../../python/sglang/srt/layers/moe/fused_moe_triton/fused_marlin_moe.py)、[marlin_template.h](../../python/sglang/kernels/jit/csrc/gemm/marlin_moe/marlin_template.h) |
+| 紧凑目标行及拒绝采样 | [dspark_verify.py](../../python/sglang/srt/speculative/dspark_components/dspark_verify.py)、[reject_sampling.py](../../python/sglang/kernels/ops/speculative/reject_sampling.py) |
+| 原生 Humming 权重准备和 EP 本地工作量 | [mxfp4_humming_moe.py](../../python/sglang/srt/layers/quantization/mxfp4_humming_moe.py)、[humming.py](../../python/sglang/srt/layers/moe/moe_runner/humming.py) |
 
 草稿 PP 对已提交的输出历史和本轮已选前缀取并集，同一 token 只扣一次。拒绝采样使用扣分后实际抽样的 $q$。目标侧由 SGLang 的原生逐位置 penalty 和验证器处理。预测头只决定验证范围，不替代目标采样。
 
 ## 5. 换环境时重建成本表
 
-[PP=0](profiles/pp0.json) 和 [PP=1.5](profiles/pp1_5.json) 各保存 128 个实测格，覆盖 $B\in\{1,8,16,32,48,64\}$ 和 38 个图档。中间并发只借用相同图档下最近的实测并发，等距时取较大者。服务期间不在线改价。
+### 5.1 使用参考表或扫描数据
+
+- `--graphs manual` 读取人工 38 档。独立 Humming 默认使用 [PP=0](profiles/pp0.json) 或 [PP=1.5](profiles/pp1_5.json)，各有 128 个实测格。人工表在同图档内使用最近的实测并发，等距取较大值。
+- `--graphs tuned` 使用 [reference.csv](profiles/reference.csv) 中已选好的图档和成本，是 Marlin、FlashInfer 的默认值。文件还含两者的人工参考表，`both` 表示历史人工表由两种 PP 共用。自动表按后端、PP 分开，同一物理图档内对并发做线性插值，超出实测范围取最近端点。服务过程中不在线改价。
+- `--scan` 调用 [autotune.py](autotune.py)，读取已有开发扫描，重新选图并定价。任何后端都可用。启动器没有在服务启动时执行 GPU 扫描。独立 Humming 需传自己的扫描，不能借用 FlashInfer 的历史自动表。
+- 使用扫描或 CSV 时，启动器创建供多进程共享的临时 profile，正常退出后清理。`--dry-run` 打印的临时路径只适合查参数。若需日后直接复用，可用 `--export-profile` 单独导出，再用 `--profile` 读取。导出文件引用当地预测头的路径。每对服务保持同一组扫描或同一份导出结果。
+
+```bash
+# 使用历史 Marlin 自动档，无需提前生成 JSON
+python launch.py --target "$TARGET" --draft "$DRAFT" --mode dynamic --pp 0 \
+    --backend marlin --graphs tuned
+
+# 独立 Humming 使用自己的扫描。加 --export-profile 时只生成文件，不启动服务
+python launch.py --target "$TARGET" --draft "$DRAFT" --mode dynamic --pp 0 \
+    --backend humming --scan native-sweep.json --export-profile local0.json
+python launch.py --target "$TARGET" --draft "$DRAFT" --mode dynamic --pp 0 \
+    --backend humming --profile local0.json
+```
+
+### 5.2 扫描数据约定
+
+使用独立开发请求，按 `1, 2, 5, 11, 21, 32, 43, 53, 64` 个活跃请求采集。物理图档由原生 20 档及实测的细分候选组成。每行从能容纳锚点的最小档开始，测至第一档可覆盖 $16B$ 为止。保留各行原生末档，细分候选不能改变该末档。
+
+| JSON 字段 | 含义 |
+|---|---|
+| `backend`、`pp` | 后端为 `marlin`、`flashinfer_mxfp4` 或 `humming`，PP 为数值 0 或 1.5 |
+| `cost[str(B)][str(T)]["ms"]` | 三次测量各一个毫秒数组，每次至少三个有效样本。$T$ 为物理图档 |
+| `curves[str(B)]` | 三次采集各为多条轮级曲线。每条长度为 $15B+1$，首项为 $B$，随后依次累加从大到小的草稿前缀存活概率 |
+
+前两次测时合并取中位数，按并发等权比较各轮最佳预期产出与耗时之比。先剪掉低价值原生档，再加入有实测收益的细分档。第三次只校验数据格式，留给独立验证，不参与选档定价。正式题池不参与扫描。四份历史扫描回放复现了全部选档及 375 个直接测量格。
+
+### 5.3 保留图档，仅重测成本
 
 更换 GPU、TP/EP、专家后端、量化、图档、模型、PP、上下文分布或运行时版本后，先用独立开发负载重新确认相对代价。移植到本分支也建议重新计时。对每个实测并发和合法图档，固定该档执行稳态解码，记录完整一轮的墙钟毫秒数。每格独立采三轮，每轮至少三次有效观测。仅合并前两轮取中位数，第三轮留作核对。
 

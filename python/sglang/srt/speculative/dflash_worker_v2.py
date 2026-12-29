@@ -1179,6 +1179,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._verify_executor: Optional[TargetVerifyExecutor] = None
         self._acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None
         self._profile_walk = None
+        self._packed_postprocess = get_spec().speculative_dflash_packed_postprocess
         path = get_spec().speculative_dflash_profile
         fixed = get_spec().speculative_dflash_fixed_verify
         if path and (
@@ -1346,6 +1347,28 @@ class DFlashWorkerV2(BaseSpecWorker):
             return None
         processors[0].defer_verify_gather = True
         return processors[0]
+
+    def _can_sample_packed(self, batch: ScheduleBatch) -> bool:
+        # A consumer that indexes B * D16 logits needs the dense scatter. The
+        # penalty stage understands packed rows, including mixed penalty batches.
+        if not self._packed_postprocess or self._selector_sample is None:
+            return False
+        info = batch.sampling_info
+        facts = info.facts
+        return not (
+            self._block_verification
+            or SIMULATE_ACC_LEN > 0
+            or batch.return_logprob
+            or info.sampling_mask_batch_indices is not None
+            or facts.any_greedy
+            or facts.truncates
+            or facts.seeded
+            or facts.watermark
+            or facts.grammar
+            or facts.logit_bias
+            or facts.custom_logit_processor
+            or facts.sanitize
+        )
 
     def _can_skip_verify_logits(self, verify: VerifyStep) -> bool:
         """The accept reads only the target argmax: the vocab shards stay ungathered."""
@@ -2622,6 +2645,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         sampling_info,
         draft_input,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
+        packed_indptr: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Scatter the selector's sparse q into a dense one for DSpark's kernel."""
         bs, block = candidates.shape
@@ -2649,6 +2673,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 cutoff_verify_lens=cutoff_verify_lens,
                 block_verification=self._block_verification,
                 split_group=self._split_accept_group,
+                packed_indptr=packed_indptr,
             )
         finally:
             # Here, not before the next write: candidate_ids may be a view of a
@@ -3626,6 +3651,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         target_predict: Optional[torch.Tensor] = None,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
         sparse_support: Optional[SparseSupport] = None,
+        packed_indptr: Optional[torch.Tensor] = None,
     ) -> BlockAccept:
         """With cutoff_verify_lens, request i accepts at most
         cutoff_verify_lens[i] - 1 drafts and takes its bonus from the last row
@@ -3658,6 +3684,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     next_token_logits=next_token_logits,
                     candidate_ids=selector_candidate_ids,
                     q_rows=selector_q_rows,
+                    packed_indptr=packed_indptr,
                     sampling_info=sampling_info,
                     draft_input=draft_input,
                     cutoff_verify_lens=cutoff_verify_lens,
@@ -4615,14 +4642,6 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_tokens[:, 0].copy_(block_ids[:, 0])
             draft_tokens[:, 1:].copy_(draft_next)
 
-        verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
-            batch, VerifyRows.block(draft_tokens, positions=positions_2d)
-        )
-        # Must stay ahead of the target verify launch below.
-        host_tree = (
-            HostVerifyTree.from_block(draft_tokens) if verify.needs_host_tree else None
-        )
-
         # --- 2) Target verify.
         # TARGET_VERIFY uses standard causal masking; custom masks are unnecessary here.
         custom_mask = None
@@ -4650,8 +4669,25 @@ class DFlashWorkerV2(BaseSpecWorker):
         run_compact = self._verify_planner is not None and (
             self._verify_planner.should_run_compact(layout=layout)
         )
+        packed_indptr = (
+            layout.qo_indptr_device
+            if run_compact and self._can_sample_packed(batch)
+            else None
+        )
+        verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
+            batch,
+            VerifyRows.block(
+                draft_tokens, positions=positions_2d, packed_indptr=packed_indptr
+            ),
+        )
+        # Must stay ahead of the target verify launch below.
+        host_tree = (
+            HostVerifyTree.from_block(draft_tokens) if verify.needs_host_tree else None
+        )
+
         if run_compact:
             target_out = self._run_compact_verify(
+                keep_packed_logits=packed_indptr is not None,
                 batch=batch,
                 layout=layout,
                 draft_tokens=draft_tokens,
@@ -4759,6 +4795,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             target_predict=target_predict,
             cutoff_verify_lens=None if layout is None else layout.verify_lens,
             sparse_support=sparse_support,
+            packed_indptr=packed_indptr,
         )
         accept = self._clamp_eviction_verify_accept(
             batch=batch, accept=accept, prefix_lens=prefix_lens
@@ -4977,10 +5014,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         layout: RaggedVerifyLayout,
         draft_tokens: torch.Tensor,
         verify_window: VerifyWindow,
+        keep_packed_logits: bool = False,
     ):
-        """Verify only verify_lens[i] rows of request i. The logits (still on
-        the vocabulary shard when the gather is deferred) and hidden states
-        come back in the [bs * block_size] layout."""
+        """Keep the hidden-state window strided for draft KV writes. Only
+        the sampling fast path consumes packed target logits."""
         target_out, _ = self._verify_executor.run_compact(
             batch=batch,
             layout=layout,
@@ -4989,6 +5026,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=int(draft_tokens.shape[0]),
             device=self.device,
             verify_window=verify_window,
+            keep_packed_logits=keep_packed_logits,
         )
         return target_out
 

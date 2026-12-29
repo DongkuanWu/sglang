@@ -7,7 +7,7 @@ import triton.language as tl
 
 from sglang.kernels.ops.activation.minimax_m3_swiglu import swiglu_oai_split
 from sglang.srt.layers import zero_copy_context
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import get_exec, get_platform
 from sglang.srt.utils import is_cuda
 from sglang.srt.utils.custom_op import register_custom_op
 
@@ -527,7 +527,14 @@ def fused_marlin_moe(
 
     is_cuda_device = _is_cuda and hidden_states.is_cuda
     is_sm90 = is_cuda_device and get_platform().is_sm90
+    # Preserve main's global-expert default. The local and K-aligned controls
+    # affect only non-paged, SM90 MXFP4 expert-parallel layers.
     use_global_experts_for_tile = is_sm90 and is_mxfp4_marlin and expert_map is not None
+    mode = (
+        get_exec().moe.marlin_mxfp4_ep_mode
+        if use_global_experts_for_tile and paged_expert_info is None
+        else "global"
+    )
 
     # M block size selection logic: use global_num_experts under SM90 MXFP4 EP
     # so tile sizing reflects true tokens per expert rather than over-counting by EP.
@@ -535,7 +542,7 @@ def fused_marlin_moe(
         M,
         topk,
         E,
-        global_num_experts if use_global_experts_for_tile else -1,
+        global_num_experts if use_global_experts_for_tile and mode != "local" else -1,
     )
 
     if global_num_experts == -1:
@@ -685,6 +692,7 @@ def fused_marlin_moe(
         use_fp32_reduce=True,
         is_zp_float=False,
         paged_expert_info=w1_info,
+        k_aligned=mode == "k_aligned",
     )
 
     if activation == "silu" and is_gated and gemm1_alpha is not None:
@@ -768,6 +776,7 @@ def fused_marlin_moe(
         use_fp32_reduce=True,
         is_zp_float=False,
         paged_expert_info=w2_info,
+        k_aligned=mode == "k_aligned",
     ).view(-1, topk, K)
 
     if no_combine:

@@ -1,4 +1,5 @@
 {
+  "backend": "humming",
   "presence_penalty": 1.5,
   "head": "pp1_5.safetensors",
   "graph_tokens": [

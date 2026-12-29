@@ -423,9 +423,14 @@ class Mxfp4Config(QuantizationConfig):
                 raise NotImplementedError
         elif isinstance(layer, FusedMoE):
             if self.is_checkpoint_mxfp4_serialized:
+                method = Mxfp4MoEMethod(prefix=prefix)
                 if get_moe_runner_backend().is_humming():
-                    return SerializedMxfp4HummingMoEMethod(prefix=prefix)
-                return Mxfp4MoEMethod(prefix=prefix)
+                    from sglang.srt.layers.quantization.mxfp4_humming_moe import (
+                        Mxfp4HummingMoEMethod,
+                    )
+
+                    return Mxfp4HummingMoEMethod(method, prefix, serialized=True)
+                return method
             elif _is_hip:
                 return Mxfp4DynamicQuantMoEMethod()
             else:
@@ -2484,81 +2489,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         return self.runner.run(
             dispatch_output._replace(hidden_states=x_padded), quant_info
         )
-
-
-class SerializedMxfp4HummingMoEMethod(Mxfp4MoEMethod):
-    """Split gate/up, packed E2M1 weights and raw group-32 E8M0 scale bytes."""
-
-    def create_moe_runner(self, layer, moe_runner_config):
-        from sglang.srt.layers.moe.moe_runner.humming import (
-            HummingGemmType,
-            get_standard_humming_moe_gemm_type,
-        )
-
-        cfg = self.moe_runner_config = moe_runner_config
-        if (
-            get_standard_humming_moe_gemm_type() != HummingGemmType.INDEXED
-            or cfg.activation != "silu"
-            or not cfg.is_gated
-            or cfg.gate_up_interleaved
-            or cfg.gemm1_alpha is not None
-            or cfg.gemm1_beta is not None
-            or cfg.gemm1_clamp_limit not in (None, cfg.swiglu_limit)
-            or cfg.apply_router_weight_on_input
-            or cfg.routed_scaling_factor not in (None, 1.0)
-            or cfg.num_fused_shared_experts
-            or self.use_mega_moe
-        ):
-            raise ValueError(
-                "Serialized MXFP4 Humming requires indexed, split gate/up SiLU experts."
-            )
-        self.runner = MoeRunner(MoeRunnerBackend.HUMMING, cfg)
-
-    @torch.no_grad()
-    def process_weights_after_loading(self, layer):
-        from humming import dtypes
-
-        from sglang.srt.layers.quantization.humming_utils import (
-            prepare_humming_moe_layer,
-        )
-
-        if self.with_bias or layer.params_dtype != torch.bfloat16:
-            raise ValueError(
-                "Serialized MXFP4 Humming requires BF16 and bias-free experts."
-            )
-        hidden, inter = layer.hidden_size, layer.intermediate_size_per_partition
-        for name, n, k in (("w13", 2 * inter, hidden), ("w2", hidden, inter)):
-            weight = getattr(layer, f"{name}_weight")
-            scale = getattr(layer, f"{name}_weight_scale")
-            if (
-                weight.dtype != torch.uint8
-                or scale.dtype != torch.uint8
-                or weight.shape != (layer.num_local_experts, n, k // 2)
-                or scale.shape != (layer.num_local_experts, n, k // 32)
-                or (scale == 255).any().item()
-            ):
-                raise ValueError(f"Invalid MXFP4 tensors for {name}.")
-            # The common checkpoint loader allocates zero bias placeholders.
-            bias = getattr(layer, f"{name}_weight_bias", None)
-            if bias is not None:
-                if bias.any().item():
-                    raise ValueError(f"Unexpected bias for {name}.")
-                delattr(layer, f"{name}_weight_bias")
-
-        prepare_humming_moe_layer(layer, {"quant_method": "mxfp4"})
-        layer._humming_serialized_mxfp4 = True
-        for name in ("w13", "w2"):
-            if (
-                layer.weight_schemas[name].b_dtype != dtypes.float4e2m1
-                or layer.humming_metas[name].a_dtype != dtypes.float8e4m3
-                or layer.humming_metas[name].c_dtype != dtypes.bfloat16
-            ):
-                raise ValueError("Expected native Humming W4A8 with BF16 output.")
-
-    def apply(self, layer, dispatch_output):
-        from sglang.srt.layers.moe.moe_runner.humming import HummingMoeQuantInfo
-
-        return self.runner.run(dispatch_output, HummingMoeQuantInfo(layer=layer))
 
 
 class Mxfp4OnlineMoEMethod(Mxfp4MoEMethod):

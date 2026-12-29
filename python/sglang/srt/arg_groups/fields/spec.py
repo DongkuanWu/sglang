@@ -111,6 +111,11 @@ class Spec(msgspec.Struct):
         "Use a fixed number of drafts per request with the DFlash2 profile. "
         "Excludes the anchor. Omit for dynamic budgeting.",
     ] = None
+    speculative_dflash_packed_postprocess: A[
+        bool,
+        "Keep DFlash2 profile target rows packed through penalties and chain sampling. "
+        "Unsupported sampling features retain the strided path.",
+    ] = False
     speculative_dspark_sps_table_path: A[
         Optional[str],
         "DSPARK only. Path to a pre-profiled SPS cost table (JSON) built offline with "

@@ -16,6 +16,7 @@ class DFlashProfile:
     def __init__(self, path: str):
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         self.head_path = Path(path).parent / data["head"]
+        interpolate = data.get("interpolate", False)
         self.presence_penalty = float(data["presence_penalty"])
         if not 0 <= self.presence_penalty <= 2:
             raise ValueError("Expected a draft presence penalty in [0, 2].")
@@ -47,8 +48,14 @@ class DFlashProfile:
                 donors = [n for n in rows if t in rows[n]]
                 if not donors:
                     raise ValueError(f"No timing for graph size {t}.")
-                donor = min(donors, key=lambda n: (abs(n - b), -n))
-                times.append(rows[donor][t] / 1000)
+                if interpolate and min(donors) < b < max(donors) and b not in donors:
+                    lo = max(n for n in donors if n < b)
+                    hi = min(n for n in donors if n > b)
+                    ms = ((b - lo) * rows[hi][t] + (hi - b) * rows[lo][t]) / (hi - lo)
+                else:
+                    donor = min(donors, key=lambda n: (abs(n - b), -n))
+                    ms = rows[donor][t]
+                times.append(ms / 1000)
             self.budgets[b] = (
                 torch.tensor(list(tiers.values()), dtype=torch.long, device="cpu"),
                 torch.tensor(times, dtype=torch.float64, device="cpu"),

@@ -60,6 +60,7 @@ def accept_sampling(
     uniform_samples: Optional[torch.Tensor] = None,
     uniform_samples_final: Optional[torch.Tensor] = None,
     target_probs: Optional[torch.Tensor] = None,
+    packed_indptr: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return _dispatch_accept_sampling(
         gather_bonus=_gather_two_level_bonus_torch,
@@ -76,6 +77,7 @@ def accept_sampling(
         uniform_samples=uniform_samples,
         uniform_samples_final=uniform_samples_final,
         target_probs=target_probs,
+        packed_indptr=packed_indptr,
     )
 
 
@@ -217,6 +219,7 @@ def _accept_sampling_core(
     uniform_samples: Optional[torch.Tensor] = None,
     uniform_samples_final: Optional[torch.Tensor] = None,
     target_probs: Optional[torch.Tensor] = None,
+    packed_indptr: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
@@ -241,6 +244,7 @@ def _accept_sampling_core(
     plain = not sampling_info.facts.truncates
     if (
         _SPLIT_ACCEPT
+        and packed_indptr is None
         and target_probs is None
         and plain
         and not block_verification
@@ -282,7 +286,19 @@ def _accept_sampling_core(
         else:
             cap_trim_lens = torch.zeros_like(correct_len)
         return correct_len, cap_trim_lens, accept_index, predicts
-    if target_probs is None:
+    if packed_indptr is not None:
+        assert plain and not block_verification and not _is_npu
+        assert target_probs is None and sampling_info.temperatures is not None
+        # A rounded-up graph can have unused rows at its end. Give those a
+        # valid temperature; no acceptance walk addresses them.
+        rows = torch.arange(target_logits.shape[0], dtype=torch.int32, device=device)
+        owners = torch.bucketize(rows, packed_indptr[1:-1], right=True)
+        target_probs = SoftmaxTemp.execute(
+            logits=target_logits,
+            temperatures=sampling_info.temperatures.index_select(0, owners),
+            rows_per_request=1,
+        ).unsqueeze(0)
+    elif target_probs is None:
         assert sampling_info.temperatures is not None
         # HIP's softmax_temp_triton splits rows dynamically by num_rows, so keep ROCm
         # top-p on build_speculative_verify_target_probs for row-split bitwise parity.
@@ -327,6 +343,8 @@ def _accept_sampling_core(
         device=device,
     )
     sampling_fn = chain_speculative_sampling_triton
+    if packed_indptr is not None:
+        sampling_fn = partial(sampling_fn, packed_indptr=packed_indptr)
     if block_verification:
         sampling_fn = partial(sampling_fn, block_verification=True)
     sampling_fn(
@@ -346,7 +364,7 @@ def _accept_sampling_core(
         deterministic=True,
     )
     correct_len = accept_token_num
-    if cutoff_verify_lens is not None:
+    if cutoff_verify_lens is not None and packed_indptr is None:
         correct_len, cap_trim_lens = CapCorrectLen.execute(
             correct_len=correct_len, verify_lens=cutoff_verify_lens
         )
@@ -371,14 +389,19 @@ def _dispatch_accept_sampling(
     uniform_samples: Optional[torch.Tensor],
     uniform_samples_final: Optional[torch.Tensor],
     target_probs: Optional[torch.Tensor] = None,
+    packed_indptr: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    if target_probs is None and _split_eligible(
-        group=split_group,
-        sampling_info=sampling_info,
-        num_logits=target_logits.numel(),
-        has_predrawn_coins=(
-            uniform_samples is not None or uniform_samples_final is not None
-        ),
+    if (
+        packed_indptr is None
+        and target_probs is None
+        and _split_eligible(
+            group=split_group,
+            sampling_info=sampling_info,
+            num_logits=target_logits.numel(),
+            has_predrawn_coins=(
+                uniform_samples is not None or uniform_samples_final is not None
+            ),
+        )
     ):
         return _accept_sampling_split(
             group=split_group,
@@ -407,6 +430,7 @@ def _dispatch_accept_sampling(
         uniform_samples=uniform_samples,
         uniform_samples_final=uniform_samples_final,
         target_probs=target_probs,
+        packed_indptr=packed_indptr,
     )
 
 

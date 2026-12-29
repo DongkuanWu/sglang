@@ -38,12 +38,15 @@ def apply_verify_penalties(
     repetition: Optional[torch.Tensor],
     min_new_tokens: Optional[torch.Tensor],
     stop_token_ids: Optional[torch.Tensor],
+    *,
+    packed_indptr: Optional[torch.Tensor] = None,
 ) -> None:
     """Apply each verify row's own sampling penalties to ``logits`` in place, bit for
     bit as non-speculative decoding would.
 
     ``logits`` holds ``width = draft_tokens.shape[1]`` rows per request; column 0
-    of ``draft_tokens`` is the tree root. Request ``i`` sits at batch position
+    of ``draft_tokens`` is the tree root. For packed chains, ``packed_indptr``
+    selects the shorter prefix of logits for each full-width draft block. Request ``i`` sits at batch position
     ``batch_indices[i]`` with its history in row ``penalty_indices[i]`` of
     ``counts`` and ``lens``. A row counts that history plus the in-vocab tokens
     from the root (exclusive) to its node (inclusive). ``next_child`` and
@@ -64,4 +67,5 @@ def apply_verify_penalties(
         repetition,
         min_new_tokens,
         stop_token_ids,
+        packed_indptr,
     )

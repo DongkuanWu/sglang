@@ -25,6 +25,7 @@ def _jit_moe_wna16_marlin_module(
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
+    k_aligned: bool = False,
 ) -> Module:
     # Keyed by weight type: a module instantiates only that type's kernels.
     args = make_cpp_args(
@@ -37,8 +38,9 @@ def _jit_moe_wna16_marlin_module(
         has_inactive_prefix_count,
     )
     return load_jit(
-        "moe_wna16_marlin",
+        "moe_wna16_marlin_k_aligned" if k_aligned else "moe_wna16_marlin",
         *args,
+        extra_cuda_cflags=["-DSGL_MARLIN_MOE_K_ALIGNED"] if k_aligned else None,
         cuda_files=["gemm/marlin_moe/moe_wna16_marlin.cuh"],
         cuda_wrappers=[
             (
@@ -141,6 +143,7 @@ def moe_wna16_marlin_gemm(
     # host tables of b_q_weight, b_scales and global_scale (0 without one), the layer's
     # expert -> slot table and its count of missing experts.
     paged_expert_info: Optional[dict] = None,
+    k_aligned: bool = False,
 ) -> torch.Tensor:
     """Project routes, preserving inactive rows in a caller-provided output.
 
@@ -247,6 +250,8 @@ def moe_wna16_marlin_gemm(
         if paged_expert_info is None
         else _jit_moe_wna16_marlin_host_copy_module
     )
+    if k_aligned and paged_expert_info is not None:
+        raise ValueError("K-aligned Marlin does not support paged experts.")
     module = load_module(
         a.dtype,
         b_q_type.id,
@@ -255,6 +260,7 @@ def moe_wna16_marlin_gemm(
         expert_ids_are_sorted and not is_ep,
         zero_inactive_output,
         has_inactive_prefix_count and expert_ids_are_sorted and not is_ep,
+        **({"k_aligned": True} if k_aligned else {}),
     )
     module.moe_wna16_marlin_gemm(
         a,
