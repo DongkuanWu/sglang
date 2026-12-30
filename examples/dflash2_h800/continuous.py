@@ -1,4 +1,4 @@
-"""Closed-loop /generate benchmark with a shared, ordered pool of tokenized requests."""
+"""Benchmark /generate under sustained load or drain an ordered pool once."""
 
 import argparse
 import asyncio
@@ -16,16 +16,18 @@ import aiohttp
 WAVE = (8, 32, 73, 80, 37, 13, 4, 1, 2, 16, 64, 80, 13, 37, 8)
 
 
-def load_pool(path):
+def load_pool(path, *, drain=False):
     pool = []
     for line in path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         row = json.loads(line)
-        ids, limit = row["input_ids"], row["max_new_tokens"]
+        ids = row["input_ids"]
+        if not isinstance(ids, list):
+            raise ValueError(f"Expected input_ids array at row {len(pool) + 1}")
+        limit = 98304 - len(ids) - 2 if drain else row["max_new_tokens"]
         if (
-            not isinstance(ids, list)
-            or not ids
+            not ids
             or any(type(x) is not int or x < 0 for x in ids)
             or type(limit) is not int
             or limit < 2
@@ -45,9 +47,7 @@ def counters(meta):
     calls = meta.get("spec_verify_ct", 0)
     if not calls:
         if out > 1:
-            raise RuntimeError(
-                "Missing streaming verification metrics; check the server branch"
-            )
+            raise RuntimeError("Missing verification metrics; check the server branch")
         return (out, 0, 0, 0)
     # cap_length includes the anchor. Count real positions, excluding graph padding.
     drafts = round(meta["spec_cap_length"] * calls) - calls
@@ -57,10 +57,77 @@ def counters(meta):
     return (out, calls, drafts, correct)
 
 
+def request_body(ids, limit, pp, *, drain=False):
+    return {
+        "input_ids": ids,
+        "stream": not drain,
+        "sampling_params": {
+            "temperature": 1.0,
+            "top_p": 1.0,
+            "top_k": -1,
+            "presence_penalty": pp,
+            "ignore_eos": not drain,
+            "max_new_tokens": limit,
+        },
+    }
+
+
+def summary(args, totals, finishes, latencies, seconds):
+    tokens, calls, drafts, correct = totals
+    if not calls or not tokens or (args.mode == "fixed5" and drafts != 5 * calls):
+        raise RuntimeError(f"Invalid window counters: {totals}")
+    return {
+        "completion_p95_s": sorted(latencies)[math.ceil(0.95 * len(latencies)) - 1]
+        if latencies
+        else None,
+        "seconds": seconds,
+        "output_tokens": tokens,
+        "tps": tokens / seconds,
+        "verify_calls": calls,
+        "avg_verify": drafts / calls,
+        "avg_accept": correct / calls,
+        "finishes": dict(finishes),
+    }
+
+
+async def drain_pool(session, url, pool, args, capacity):
+    # Keep at most one request per slot, then time the final underfilled batches.
+    jobs = iter(pool)
+    results = []
+
+    async def generate(ids, limit):
+        body = request_body(ids, limit, args.pp, drain=True)
+        if args.return_logprob:
+            body.update(return_logprob=True, logprob_start_len=-1)
+        sent = time.monotonic()
+        async with session.post(url, json=body) as response:
+            meta = (await response.json())["meta_info"]
+        finish = meta["finish_reason"]["type"]
+        counts = counters(meta)
+        if finish not in ("length", "stop") or not 0 < counts[0] <= limit:
+            raise RuntimeError(f"Invalid natural completion: {finish}, {counts[0]}")
+        if finish == "length" and counts[0] != limit:
+            raise RuntimeError("Truncated generation")
+        return counts, finish, time.monotonic() - sent
+
+    async def worker():
+        for row in jobs:
+            results.append(await generate(*row))
+
+    start = time.monotonic()
+    await asyncio.gather(*(worker() for _ in range(min(len(pool), capacity))))
+    elapsed = time.monotonic() - start
+    counts, finishes, latencies = zip(*results)
+    totals = [sum(values) for values in zip(*counts)]
+    return summary(args, totals, Counter(finishes), latencies, elapsed)
+
+
 async def run(args):
-    pool = load_pool(args.data)
-    jobs = itertools.cycle(pool)
-    timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=180)
+    drain = getattr(args, "drain", False)
+    pool = load_pool(args.data, drain=drain)
+    timeout = aiohttp.ClientTimeout(
+        total=None, sock_connect=30, sock_read=None if drain else 180
+    )
     base = args.url.rstrip("/")
     async with aiohttp.ClientSession(timeout=timeout, raise_for_status=True) as session:
         async with session.get(base + "/server_info") as response:
@@ -69,7 +136,7 @@ async def run(args):
         cfg = json.loads(profile.read_text(encoding="utf-8"))
         backend = cfg.get("backend", "humming")
         capacity = cfg["graph_tokens"][-1] // 16
-        if args.concurrency > capacity:
+        if not drain and args.concurrency > capacity:
             raise ValueError(
                 f"Requested concurrency exceeds service capacity {capacity}"
             )
@@ -92,6 +159,36 @@ async def run(args):
         if cfg["presence_penalty"] != args.pp:
             raise RuntimeError("Draft and target presence penalties differ")
 
+        common = {
+            "mode": args.mode,
+            "pp": args.pp,
+            "menu": cfg.get("menu"),
+            "sweep_id": cfg.get("sweep_id"),
+            "profile": profile.name,
+            "cost_id": hashlib.blake2s(
+                json.dumps(cfg, sort_keys=True).encode()
+            ).hexdigest(),
+            "backend": backend,
+            "precision": expected.get("flashinfer_mxfp4_moe_precision"),
+            "capacity": capacity,
+            "marlin_mode": server["marlin_mxfp4_ep_mode"]
+            if backend == "marlin"
+            else None,
+            "graph_tokens": cfg["graph_tokens"],
+            "packed_requested": server["speculative_dflash_packed_postprocess"],
+            "workload": hashlib.blake2s(json.dumps(pool).encode()).hexdigest(),
+            "pool_size": len(pool),
+            "server_version": server.get("version"),
+        }
+        if drain:
+            return {
+                **common,
+                "protocol": "drain",
+                "concurrency": capacity,
+                "return_logprob": args.return_logprob,
+                **await drain_pool(session, base + "/generate", pool, args, capacity),
+            }
+        jobs = itertools.cycle(pool)
         start = time.monotonic() + args.warmup
         end = start + args.seconds
         stop = end + args.tail
@@ -142,18 +239,7 @@ async def run(args):
                     await admitted.wait()
                     continue
                 ids, limit = next(jobs)
-                body = {
-                    "input_ids": ids,
-                    "stream": True,
-                    "sampling_params": {
-                        "temperature": 1.0,
-                        "top_p": 1.0,
-                        "top_k": -1,
-                        "presence_penalty": args.pp,
-                        "ignore_eos": True,
-                        "max_new_tokens": limit,
-                    },
-                }
+                body = request_body(ids, limit, args.pp)
                 prev = (0, 0, 0, 0)
                 finished = False
                 sent = time.monotonic()
@@ -235,30 +321,10 @@ async def run(args):
     samples = sum(running.values())
     if args.load_interval and not samples:
         raise RuntimeError("No scheduler load samples in the measurement window")
-    tokens, calls, drafts, correct = totals
-    if not calls or not tokens or (args.mode == "fixed5" and drafts != 5 * calls):
-        raise RuntimeError(f"Invalid window counters: {totals}")
     return {
-        "mode": args.mode,
-        "pp": args.pp,
-        "menu": cfg.get("menu"),
-        "sweep_id": cfg.get("sweep_id"),
-        "profile": profile.name,
-        "cost_id": hashlib.blake2s(
-            json.dumps(cfg, sort_keys=True).encode()
-        ).hexdigest(),
-        "backend": backend,
-        "precision": expected.get("flashinfer_mxfp4_moe_precision"),
-        "capacity": capacity,
-        "completion_p95_s": sorted(latencies)[math.ceil(0.95 * len(latencies)) - 1]
-        if latencies
-        else None,
-        "marlin_mode": server["marlin_mxfp4_ep_mode"] if backend == "marlin" else None,
-        "graph_tokens": cfg["graph_tokens"],
-        "packed_requested": server["speculative_dflash_packed_postprocess"],
+        **common,
+        **summary(args, totals, finishes, latencies, args.seconds),
         "full_client_fraction": full_seconds / args.seconds,
-        "workload": hashlib.blake2s(json.dumps(pool).encode()).hexdigest(),
-        "pool_size": len(pool),
         "concurrency": args.concurrency,
         "targets": list(targets),
         "segments": [
@@ -280,15 +346,7 @@ async def run(args):
         else None,
         "avg_waiting": waiting / samples if samples else None,
         "warmup": args.warmup,
-        "seconds": args.seconds,
         "tail": args.tail,
-        "output_tokens": tokens,
-        "tps": tokens / args.seconds,
-        "verify_calls": calls,
-        "avg_verify": drafts / calls,
-        "avg_accept": correct / calls,
-        "finishes": dict(finishes),
-        "server_version": server.get("version"),
     }
 
 
@@ -305,9 +363,19 @@ def main():
         action="store_true",
         help="Run 15 consecutive load targets on the same capacity-80 service.",
     )
-    parser.add_argument("--warmup", type=int, default=180)
-    parser.add_argument("--seconds", type=int, default=1800)
-    parser.add_argument("--tail", type=int, default=30)
+    load.add_argument(
+        "--drain",
+        action="store_true",
+        help="Submit the pool once with EOS and time through the last completion.",
+    )
+    parser.add_argument(
+        "--return-logprob",
+        action="store_true",
+        help="Request output logprobs during a drain (dense postprocessing).",
+    )
+    parser.add_argument("--warmup", type=int)
+    parser.add_argument("--seconds", type=int)
+    parser.add_argument("--tail", type=int)
     parser.add_argument(
         "--load-interval",
         type=int,
@@ -315,6 +383,18 @@ def main():
         help="Poll /v1/loads every N seconds (0 disables).",
     )
     args = parser.parse_args()
+    if args.drain:
+        if args.load_interval or any(
+            n is not None for n in (args.seconds, args.warmup, args.tail)
+        ):
+            parser.error("--drain does not use window or scheduler sampling options")
+        print(json.dumps(asyncio.run(run(args)), indent=2))
+        return
+    if args.return_logprob:
+        parser.error("--return-logprob requires --drain")
+    args.warmup = 180 if args.warmup is None else args.warmup
+    args.seconds = 1800 if args.seconds is None else args.seconds
+    args.tail = 30 if args.tail is None else args.tail
     if args.wave:
         args.concurrency = max(WAVE)
         if args.seconds != 1800:

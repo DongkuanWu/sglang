@@ -6,6 +6,10 @@ from pathlib import Path
 
 
 def compare(fixed, dynamic, *, menus=False):
+    protocol = fixed.get("protocol", "continuous")
+    if protocol != dynamic.get("protocol", "continuous"):
+        raise ValueError("Different benchmark protocols")
+    drain = protocol == "drain"
     if fixed.get("targets", [fixed["concurrency"]]) != dynamic.get(
         "targets", [dynamic["concurrency"]]
     ):
@@ -19,10 +23,11 @@ def compare(fixed, dynamic, *, menus=False):
         *(("packed_requested", "sweep_id") if menus else ("cost_id", "graph_tokens")),
         "workload",
         "concurrency",
-        "load_interval",
-        "warmup",
-        "seconds",
-        "tail",
+        *(
+            ("pool_size", "return_logprob")
+            if drain
+            else ("load_interval", "warmup", "seconds", "tail")
+        ),
         "server_version",
     ):
         if fixed[key] != dynamic[key]:
@@ -41,22 +46,37 @@ def compare(fixed, dynamic, *, menus=False):
     )
     reference = fixed["menu"] if menus else "fixed5"
     baseline = fixed["output_tokens"] / fixed["seconds"]
-    print(
-        f"| PP | Mode | Output tokens | Seconds | Token/s | vs {reference} | Verify | Accept | Mean clients | Full clients | Mean running | P95 s | Graphs | Packed requested |"
-    )
-    print("|---:|:---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---|")
+    if drain:
+        print(
+            f"| PP | Mode | Output tokens | Seconds | Token/s | vs {reference} | Verify | Accept | Stop | Length | P95 s |"
+        )
+        print("|---:|:---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    else:
+        print(
+            f"| PP | Mode | Output tokens | Seconds | Token/s | vs {reference} | Verify | Accept | Mean clients | Full clients | Mean running | P95 s | Graphs | Packed requested |"
+        )
+        print("|---:|:---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---|")
     for row in (fixed, dynamic):
-        running = "-" if row["avg_running"] is None else f"{row['avg_running']:.2f}"
         latency = (
             "-" if row["completion_p95_s"] is None else f"{row['completion_p95_s']:.2f}"
         )
         mode = row["menu"] if menus else row["mode"]
         tps = row["output_tokens"] / row["seconds"]
         gain = "-" if row is fixed else f"{tps / baseline - 1:+.2%}"
-        print(
+        values = (
             f"| {row['pp']} | {mode} | {row['output_tokens']:,} | {row['seconds']} | "
             f"{tps:,.2f} | {gain} | {row['avg_verify']:.3f} | {row['avg_accept']:.3f} | "
-            f"{row['avg_concurrency']:.3f} | {row['full_client_fraction']:.2%} | {running} | {latency} | {len(row['graph_tokens'])} | {row['packed_requested']} |"
+        )
+        if drain:
+            stop = row["finishes"].get("stop", 0)
+            length = row["finishes"].get("length", 0)
+            if stop + length != row["pool_size"]:
+                raise ValueError("Incomplete drain")
+            print(f"{values}{stop} | {length} | {latency} |")
+            continue
+        running = "-" if row["avg_running"] is None else f"{row['avg_running']:.2f}"
+        print(
+            f"{values}{row['avg_concurrency']:.3f} | {row['full_client_fraction']:.2%} | {running} | {latency} | {len(row['graph_tokens'])} | {row['packed_requested']} |"
         )
 
 

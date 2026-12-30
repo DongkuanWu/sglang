@@ -2,11 +2,13 @@
 
 这组实验比较两种验证策略。两组均由 DFlash2 生成一个宽度为 16 的块（1 个锚点和 15 个草稿），目标模型默认使用独立 Humming W4A8，可切换至 Marlin、FlashInfer Humming 或 FlashInfer CUTLASS。固定组每条请求验证前 5 个草稿。动态组根据预测的接受概率和离线实测耗时选择总预算，再把验证位置分给各请求。配置文件默认关闭，普通 SGLang 启动命令无需改动。
 
-**启动时自动扫描**　[实测结果、选图原理与 1–80 并发复测](AUTOTUNE.md) · [60 个持续负载窗口](profiles/sustained.csv)。在本目录运行。先按第 2 节准备模型环境及独立开发输入。
+**最新结果（2026-12-30）**　容量 80、PP=1.5/1.5 下，交叉测时自动选图在 3 个涨落负载和 9 个留出并发场景中，全部达到人工扩图吞吐的 99%。持续 4、8 并发和自然排空仍有损失。保留 `classic` 为默认选择器，按需用 `--selector cross`。见[实验协议与结果](AUTOTUNE.md)和[156 条测量记录](profiles/autotune80.csv)。
+
+**启动时自动扫描**　在本目录运行。先按第 2 节准备模型环境及独立开发输入。
 
 ```bash
 python launch.py --target "$TARGET" --draft "$DRAFT" --mode dynamic --pp 1.5 \
-    --backend marlin --autotune dev.jsonl
+    --backend marlin --autotune dev.jsonl --selector cross
 ```
 
 **复现前提**
@@ -36,6 +38,16 @@ python launch.py --target "$TARGET" --draft "$DRAFT" --mode dynamic --pp 1.5 \
 
 后续扩图覆盖持续 1、2、4、8、64、80 并发。扩图相对固定 5 在 18/18 组提升吞吐，相对原自动方案为 9/18，只有 4/18 同时降低完成请求 P95。持续 64 时三种后端均下降 0.58%–1.29%。因此保留原自动选图规则，扩图和交叉测时均显式启用。
 
+本轮把同一套图档用于实际并发 1–80。三种后端均逐轮动态选预算。涨落吞吐按 15 段合计输出除以完整 1,800 秒，含所有过渡。增幅分母为同后端的人工扩图，单位为 token/s。
+
+| 目标后端 | 原生图 | 上一版自动 | 人工扩图 | 本轮自动 | 相对人工 | 人工 → 本轮图档数 |
+|---|---:|---:|---:|---:|---:|---:|
+| Marlin W4A16 | 2,703.16 | 2,669.50 | 2,711.94 | 2,698.68 | −0.49% | 36 → 19 |
+| FlashInfer Humming W4A8 | 2,777.65 | 2,861.34 | 2,772.73 | 2,810.43 | +1.36% | 36 → 20 |
+| FlashInfer CUTLASS W4A16 | 2,937.49 | 2,993.88 | 2,945.75 | 2,998.98 | +1.81% | 38 → 21 |
+
+本轮没有固定 5 或独立 indexed Humming 对照。每组各跑一次，节点、采样轨迹和降载时未完成的请求均可能影响结果。表中数据来自原实验引擎。
+
 ### 1.2 两条 Humming 路径
 
 | 启动器 `--backend` | 目标模型执行方式 | 随附参考图档 |
@@ -43,6 +55,7 @@ python launch.py --target "$TARGET" --draft "$DRAFT" --mode dynamic --pp 1.5 \
 | `humming`（默认） | 复用 SGLang Humming runner，调用 humming-kernels 的 indexed W4A8，按 EP 本地预计路由量选核 | 独立 Humming 人工 38 档 |
 | `flashinfer` | `flashinfer_mxfp4` 的 FP8 激活路径，由 FlashInfer 选择 MoE 实现及内核 | FlashInfer 历史自动或人工档 |
 | `marlin` | MXFP4 Marlin W4A16，默认使用全局专家数估算工作量 | Marlin 历史自动或人工档 |
+| `cutlass` | `flashinfer_mxfp4` 的 BF16 激活路径，W4A16 | 容量 80 实测配置或本机扫描 |
 
 目标检查点已打包 MXFP4 专家权重及每 32 个权重的 E8M0 缩放。上游 Humming 适配器原有入口接收 FP8 权重再转换，本分支在同一个 `Mxfp4HummingMoEMethod` 中增加直接读取已量化权重的入口。两种输入共享 Humming 的准备和执行接口。`--speculative-moe-runner-backend` 是草稿侧选项，与表中的目标侧选项分开。
 
@@ -64,14 +77,31 @@ python launch.py --target "$TARGET" --draft "$DRAFT" --mode dynamic --pp 1.5 \
 
 ## 2. 环境与输入
 
+### 2.1 B1 预测头权重
+
+**本轮双侧 PP=1.5，使用第二行。** 下列 B1 文件是训练导出的预测头。仓库中的 safetensors 已包含对应参数，在其他机器上无须挂载 B1 目录。
+
+| 双侧 PP | B1 预测头源文件（Marlin） | 启动器随 `--pp` 加载 |
+|---|---|---|
+| 0/0 | `/work/projects/polyullm/dongkuan/flow18-20261217/dk-f53bmn0ce/tiny.json` | [pp0.safetensors](profiles/pp0.safetensors) |
+| 1.5/1.5 | `/work/projects/polyullm/dongkuan/flow18-20261217/dk-f53bmn1ce/tiny.json` | [pp1_5.safetensors](profiles/pp1_5.safetensors) |
+
+同一父目录下，FlashInfer Humming 的两个子目录依次为 `dk-f53bhn0ce`、`dk-f53bhn1ce`，FlashInfer CUTLASS 为 `dk-f53bcn0ce`、`dk-f53bcn1ce`，文件名均为 `tiny.json`。三个后端在同一 PP 下共用相同预测头，整轮成本须按后端分别测量。
+
+读取 `scratch.weight`（4,610 维）、`scratch.bias` 和 `normalization.mean/std`。最后两维是当前位置的熵和截至当前位置的平均熵。两份导出头的四个 FP32 张量均已逐项核对。`--draft` 指向 DFlash2 模型目录，`--profile` 读取包含图档和成本的服务配置，请勿传入 `tiny.json`。
+
+### 2.2 运行环境与题池
+
 | 项目 | 原实验 | 本分支 |
 |---|---|---|
 | 硬件 | H800 × 4，SM90，驱动 580.105.08 | 同型四卡，使用兼容所安装 CUDA 的驱动 |
-| 软件 | CUDA 13.0，PyTorch 2.13.0+cu130，FlashInfer 0.6.18，humming-kernels 0.1.12，sgl-deep-gemm 0.2.0 | 以 [python/pyproject.toml](../../python/pyproject.toml) 为准，PyTorch 2.15.0、FlashInfer 0.7.8、humming-kernels 0.1.18、sgl-deep-gemm 0.3.0 |
+| 软件 | CUDA 13.0，PyTorch 2.13.0+cu130，FlashInfer Python/cubin 0.6.18、JIT cache 0.6.18+cu130，humming-kernels 0.1.12，sgl-deep-gemm 0.2.0 | 以 [python/pyproject.toml](../../python/pyproject.toml) 为准，PyTorch 2.15.0、FlashInfer 0.7.8、humming-kernels 0.1.18、sgl-deep-gemm 0.3.0、Transformers 5.19.0 |
 | 目标 | MOPD14.3 iter64，InfixV1ForCausalLM，42 层，隐藏维 4096，词表 129280 | 需提供兼容的 SGLang 模型适配包、模型配置和权重 |
 | 专家 | 288 个，top-13，EP4 每卡 72 个，FFN 1408，MXFP4 g32 | gate/up 分开存放，E2M1 低位优先，uint8 E8M0 缩放，FP8 E4M3 激活，BF16 输出 |
 | 草稿 | DFlash2 step60000，D16，未移位，top-16 selector，投影秩 512 | 相同草稿模型与词表，selector 投影不量化 |
-| 服务 | T=1，top-p=1，种子 7234，96K 上下文，不限制总预算为固定值 | 按后端和扫描结果捕获 CUDA Graph，容量 64 或 80，KV 上限 1,835,008，预填补位阈值 4 |
+| 服务 | T=1，top-p=1，开发测时种子 6234，正式种子 7234，96K 上下文，不限制总预算为固定值 | 按后端和扫描结果捕获 CUDA Graph，容量 64 或 80，KV 上限 1,835,008，预填补位阈值 4 |
+
+本次移植基于上游 `4038f71fe551b13044a603a3201badf8550b5674`。原实验用单节点 4 GPU、32 CPU 和 256 GB 内存，`mem_fraction_static=0.75`，注意力后端 FA3。运行前后用 [environment.py](environment.py) 记录依赖与可见 GPU，核对四张卡、版本和运行参数。
 
 在已安装 NVIDIA 驱动、CUDA 工具链和编译工具的 Linux 主机上，从仓库根目录运行。使用独立虚拟环境，避免把旧引擎的包版本覆盖到新分支。
 
@@ -84,6 +114,7 @@ python -m pip freeze > environment.txt
 git rev-parse HEAD
 nvidia-smi
 cd examples/dflash2_h800
+python environment.py > runtime.json
 ```
 
 目标模型适配包须能被当前 Python 导入。通过 `SGLANG_EXTERNAL_MODEL_PACKAGE` 指向包名，由子模块导出 `EntryClass = InfixV1ForCausalLM`，并使 Transformers 能解析 `infix_v1` 的配置。适配包需要提供 DFlash 的目标隐藏层输出、输入嵌入及 LM head。构造 FusedMoE 时按实际权重使用 `gate_up_interleaved=False`，无专家 bias，无融合共享专家，激活为门控 SiLU。交错权重不能仅靠改标记接入。若模型确实需要自定义代码，审查后才给启动器加 `--trust-remote-code`。
@@ -171,6 +202,8 @@ $$
 ## 5. 换环境时重建成本表
 
 ### 5.1 启动扫描、参考表和缓存
+
+- `--graphs measured80 --menu auto` 直接复用[容量 80 的开发测时](profiles/measured80.csv)。限 PP=1.5、Marlin global、FlashInfer FP8 或 BF16。可切换 `native`、`prior`、`expanded80`。使用 `--export-profile` 可导出单套服务配置。换环境先在本机扫描核对。
 
 - `--autotune dev.jsonl` 在服务监听前完成本机 GPU 测时和选图，无需现成 profile。默认 64 容量，`--capacity 80` 支持 80。`--selector cross` 试验跨轮稳健性。测时涉及多次引擎加载，线上建议预先导出缓存。见[完整方法](AUTOTUNE.md)。
 

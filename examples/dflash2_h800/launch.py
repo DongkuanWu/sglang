@@ -15,6 +15,35 @@ from pathlib import Path
 PROFILES = Path(__file__).resolve().parent / "profiles"
 
 
+MEASURED_MENUS = {"native": "A", "prior": "B", "expanded80": "C", "auto": "D"}
+
+
+def measured_profile(backend, menu):
+    # The four menus share the same GPU measurements for each backend.
+    costs = {}
+    rows = {}
+    with (PROFILES / "measured80.csv").open(encoding="utf-8", newline="") as f:
+        for cell in csv.DictReader(f):
+            if cell["backend"] != backend:
+                continue
+            b, t, ms = cell["batch"], cell["graph_tokens"], float(cell["step_ms"])
+            costs.setdefault(b, {})[t] = ms
+            if MEASURED_MENUS[menu] in cell["menus"]:
+                rows.setdefault(b, {})[t] = ms
+    if not rows:
+        raise ValueError(f"No capacity-80 measurements for {backend}, {menu}")
+    return dict(
+        graph_tokens=sorted({int(t) for row in rows.values() for t in row}),
+        step_ms=rows,
+        interpolate=True,
+        subset_of_sweep=True,
+        menu=menu,
+        sweep_id=hashlib.blake2s(
+            json.dumps(costs, sort_keys=True).encode()
+        ).hexdigest(),
+    )
+
+
 def cached_costs(backend, graphs, pp):
     rows = {}
     with (PROFILES / "reference.csv").open(encoding="utf-8", newline="") as f:
@@ -48,7 +77,7 @@ def parse_args():
         metavar="DEV.jsonl",
         help="Time GPU decode waves before serving.",
     )
-    source.add_argument("--graphs", choices=["manual", "tuned"])
+    source.add_argument("--graphs", choices=["manual", "tuned", "measured80"])
     parser.add_argument(
         "--selector",
         choices=["classic", "cross"],
@@ -93,8 +122,23 @@ def parse_args():
         parser.error("--marlin-mode only applies to the Marlin target.")
     if args.backend == "humming" and args.graphs == "tuned":
         parser.error("Native Humming needs its own --autotune or --scan.")
-    if args.backend == "cutlass" and not (args.profile or args.scan or args.autotune):
-        parser.error("CUTLASS requires --autotune, --scan or --profile.")
+    if args.graphs == "measured80":
+        if (
+            args.backend == "humming"
+            or args.pp != 1.5
+            or args.capacity not in (None, 80)
+            or args.marlin_mode not in (None, "global")
+            or args.menu not in MEASURED_MENUS
+        ):
+            parser.error(
+                "measured80 requires PP=1.5, capacity 80, marlin (global), flashinfer or "
+                "cutlass and menu native, prior, expanded80 or auto."
+            )
+        args.capacity = 80
+    elif args.backend == "cutlass" and not (args.profile or args.scan or args.autotune):
+        parser.error(
+            "CUTLASS requires --autotune, --scan, --profile or --graphs measured80."
+        )
     if args.selector and not args.autotune:
         parser.error(
             "--selector applies to --autotune. Saved scans identify their selector."
@@ -114,8 +158,10 @@ def parse_args():
         parser.error("The historical prior menu requires --selector cross.")
     if args.save_scan and not args.autotune:
         parser.error("--save-scan requires --autotune")
-    if args.menu != "auto" and not (args.autotune or args.scan):
-        parser.error("--menu requires --autotune or --scan")
+    if args.menu != "auto" and not (
+        args.autotune or args.scan or args.graphs == "measured80"
+    ):
+        parser.error("--menu requires --autotune, --scan or --graphs measured80")
     if args.autotune:
         args.capacity = args.capacity or 64
         if args.menu.startswith("expanded") and (int(args.menu[8:]) >= 64) != (
@@ -153,6 +199,13 @@ def resolve_profile(args, env):
     name = "pp1_5" if args.pp else "pp0"
     head = PROFILES / f"{name}.safetensors"
     target = settings(args)
+    if args.graphs == "measured80":
+        return None, dict(
+            **target,
+            head=str(head),
+            presence_penalty=args.pp,
+            **measured_profile(args.backend, args.menu),
+        )
     if args.scan or args.autotune:
         if args.autotune:
             from sweep import calibrate
@@ -160,7 +213,7 @@ def resolve_profile(args, env):
             data = calibrate(
                 args=args,
                 backend=target["backend"],
-                command=partial(server_args, args),
+                command=partial(server_args, args, seed=6234),
                 env=env,
                 head=head,
             )
@@ -308,7 +361,7 @@ def environment(args):
     return env
 
 
-def server_args(args, *, path, capacity, mode, postprocess):
+def server_args(args, *, path, capacity, mode, postprocess, seed=7234):
     cmd = [
         "--model-path",
         args.target,
@@ -347,7 +400,7 @@ def server_args(args, *, path, capacity, mode, postprocess):
         "--mem-fraction-static",
         "0.75",
         "--random-seed",
-        "7234",
+        str(seed),
         "--cuda-graph-max-bs-decode",
         str(capacity),
         "--cuda-graph-bs-decode",
