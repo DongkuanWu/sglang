@@ -101,7 +101,7 @@ python launch.py --target "$TARGET" --draft "$DRAFT" --mode dynamic --pp 1.5 \
 | 草稿 | DFlash2 step60000，D16，未移位，top-16 selector，投影秩 512 | 相同草稿模型与词表，selector 投影不量化 |
 | 服务 | T=1，top-p=1，开发测时种子 6234，正式种子 7234，96K 上下文，不限制总预算为固定值 | 按后端和扫描结果捕获 CUDA Graph，容量 64 或 80，KV 上限 1,835,008，预填补位阈值 4 |
 
-本次移植基于上游 `4038f71fe551b13044a603a3201badf8550b5674`。原实验用单节点 4 GPU、32 CPU 和 256 GB 内存，`mem_fraction_static=0.75`，注意力后端 FA3。运行前后用 [environment.py](environment.py) 记录依赖与可见 GPU，核对四张卡、版本和运行参数。
+本次移植基于上游 `31109cea80afc51b8e67848dee8cd29bf21873ca`。原实验用单节点 4 GPU、32 CPU 和 256 GB 内存，`mem_fraction_static=0.75`，注意力后端 FA3。运行前后用 [environment.py](environment.py) 记录依赖与可见 GPU，核对四张卡、版本和运行参数。
 
 在已安装 NVIDIA 驱动、CUDA 工具链和编译工具的 Linux 主机上，从仓库根目录运行。使用独立虚拟环境，避免把旧引擎的包版本覆盖到新分支。
 
