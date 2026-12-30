@@ -22,6 +22,8 @@ namespace sglang {
 struct VerifyPenaltiesParams {
   void* __restrict__ logits;
   int64_t logits_stride;
+  const int32_t* __restrict__ packed_indptr;
+  int64_t num_logit_rows;
   const void* __restrict__ draft_tokens;
   int64_t draft_tokens_stride;
   bool draft_tokens_are_int64;
@@ -166,7 +168,18 @@ __global__ void verify_penalties_kernel(const __grid_constant__ VerifyPenaltiesP
   const int64_t penalty_index = p.penalty_indices[request];
   const int32_t chunk_begin = blockIdx.x * kChunk;
   const int32_t row_begin = blockIdx.z * p.rows_per_cta;
-  const int32_t row_end = min(width, row_begin + p.rows_per_cta);
+  // The draft and ancestor tables retain their original stride. Both the
+  // vector pass and the per-token corrections must use the same packed base.
+  int64_t first = batch_index * width;
+  int32_t valid = width;
+  if (p.packed_indptr != nullptr) {
+    first = p.packed_indptr[batch_index];
+    const int64_t end = p.packed_indptr[batch_index + 1];
+    if (first < 0 || end > p.num_logit_rows || end <= first || end - first > width) return;
+    valid = static_cast<int32_t>(end - first);
+    if (row_begin >= valid) return;
+  }
+  const int32_t row_end = min(valid, row_begin + p.rows_per_cta);
   const uint32_t local = tid * kVec;
   const int32_t v0 = chunk_begin + local;
   const bool whole_vector = p.vectorized && v0 + static_cast<int32_t>(kVec) <= vocab_size;
@@ -196,7 +209,7 @@ __global__ void verify_penalties_kernel(const __grid_constant__ VerifyPenaltiesP
   const int32_t min_new_tokens = p.min_new_tokens != nullptr ? p.min_new_tokens[penalty_index] : 0;
   const int32_t history_len = p.lens[penalty_index];
 
-  T* rows = static_cast<T*>(p.logits) + batch_index * width * p.logits_stride + v0;
+  T* rows = static_cast<T*>(p.logits) + first * p.logits_stride + v0;
   const auto load_row_elements = [&](LogitVec& x, int32_t j) {
     const T* row = rows + j * p.logits_stride;
     T* elements = reinterpret_cast<T*>(&x);
@@ -359,7 +372,7 @@ __global__ void verify_penalties_kernel(const __grid_constant__ VerifyPenaltiesP
     const int32_t v = chunk_begin + entry;
     const bool entry_on_path = (path_bits[entry / 32] >> (entry % 32)) & 1u;
     const bool entry_is_stop = (stop_bits[entry / 32] >> (entry % 32)) & 1u;
-    T* logit = static_cast<T*>(p.logits) + (batch_index * width + j) * p.logits_stride + v;
+    T* logit = static_cast<T*>(p.logits) + (first + j) * p.logits_stride + v;
     const T original = *logit;
     int32_t count = counts[v];
     if (entry_on_path) {
@@ -389,7 +402,8 @@ void apply_verify_penalties(
     tvm::ffi::Optional<tvm::ffi::TensorView> presence,
     tvm::ffi::Optional<tvm::ffi::TensorView> repetition,
     tvm::ffi::Optional<tvm::ffi::TensorView> min_new_tokens,
-    tvm::ffi::Optional<tvm::ffi::TensorView> stop_token_ids) {
+    tvm::ffi::Optional<tvm::ffi::TensorView> stop_token_ids,
+    tvm::ffi::Optional<tvm::ffi::TensorView> packed_indptr) {
   using namespace host;
   using Layout = VerifyPenaltiesLayout<T>;
   SymbolicSize bs{"bs"}, width{"width"}, vocab{"vocab"}, n{"num_penalized"}, num_rows{"num_history_rows"};
@@ -402,7 +416,14 @@ void apply_verify_penalties(
       .with_dtype<int32_t, int64_t>()
       .with_device(device)
       .verify(draft_tokens);
-  const int64_t num_logit_rows = bs.unwrap() * width.unwrap();
+  const int32_t* packed_ptr = nullptr;
+  int64_t num_logit_rows = bs.unwrap() * width.unwrap();
+  if (packed_indptr.has_value()) {
+    CHECK_HOST(!next_child.has_value()) << "Packed verify penalties require a chain";
+    TensorMatcher({bs.unwrap() + 1}).with_dtype<int32_t>().with_device(device).verify(packed_indptr.value());
+    packed_ptr = static_cast<const int32_t*>(packed_indptr.value().data_ptr());
+    num_logit_rows = logits.size(0);
+  }
   TensorMatcher({num_logit_rows, vocab})  //
       .with_strides({logits_stride, 1})
       .with_dtype<T>()
@@ -492,6 +513,8 @@ void apply_verify_penalties(
   const auto params = VerifyPenaltiesParams{
       .logits = logits.data_ptr(),
       .logits_stride = logits_stride.unwrap(),
+      .packed_indptr = packed_ptr,
+      .num_logit_rows = num_logit_rows,
       .draft_tokens = draft_tokens.data_ptr(),
       .draft_tokens_stride = tokens_stride.unwrap(),
       .draft_tokens_are_int64 = draft_tokens.dtype().bits == 64,

@@ -25,6 +25,7 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
 from sglang.srt.runtime_context import get_disagg, get_parallel, get_schedule, get_spec
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dspark_components.dflash_profile import DFlashProfile
 from sglang.srt.speculative.dspark_components.dspark_sps import (
     SpsAdditiveCostTable,
     SpsCostTable,
@@ -94,6 +95,8 @@ class DSparkVerifyPlanner:
         verify_num_draft_tokens: int,
         tp_sync: SpecTpSync,
         online_confidence: bool = False,
+        profile: Optional[DFlashProfile] = None,
+        fixed_drafts: Optional[int] = None,
     ) -> None:
         self.draft_model = draft_model
         self.gamma = gamma
@@ -154,6 +157,10 @@ class DSparkVerifyPlanner:
         self._dp_tier_gather_enabled = False
         self._is_verify_all = True
         self._uniform_layout_cache: dict = {}
+        self._fixed_drafts = fixed_drafts
+        if fixed_drafts is not None:
+            self._is_verify_all = False
+            return
         if self._ragged_verify_mode is not RaggedVerifyMode.STATIC:
             if not self.carries_confidence:
                 raise ValueError(
@@ -162,11 +169,12 @@ class DSparkVerifyPlanner:
                     f"the draft has neither a confidence head nor the online "
                     f"acceptance estimator. Run SGLANG_RAGGED_VERIFY_MODE=static."
                 )
-            sps_table = build_sps_cost_table(
+            sps_table = profile or build_sps_cost_table(
                 verify_num_draft_tokens=self.verify_num_draft_tokens,
             )
             self._is_verify_all = (
                 self._ragged_verify_mode is RaggedVerifyMode.COMPACT
+                and profile is None
                 and is_uninitialized_sps_table(sps_table)
             )
             relay_lag_steps = (
@@ -194,7 +202,9 @@ class DSparkVerifyPlanner:
             )
             if tp_rank == 0:
                 sps_table_source = (
-                    get_spec().speculative_dspark_sps_table_path or "uninitialized"
+                    get_spec().speculative_dflash_profile
+                    or get_spec().speculative_dspark_sps_table_path
+                    or "uninitialized"
                 )
                 logger.info(
                     "DSpark ragged-verify scheduler enabled (mode=%s, lag=%d, "
@@ -400,6 +410,8 @@ class DSparkVerifyPlanner:
     ) -> Optional[int]:
         """Per-step verify-token budget: under overlap it was precomputed into
         the draft input by prepare_verify_budget; otherwise compute it now."""
+        if self._fixed_drafts is not None:
+            return self._fixed_drafts * int(req_pool_indices.shape[0])
         if not self.schedules_verify_budget or confidence is None:
             return None
         if get_schedule().launches_before_result:
@@ -458,7 +470,8 @@ class DSparkVerifyPlanner:
             return None
         num_reqs = int(req_pool_indices.shape[0])
         if self._ragged_verify_mode is RaggedVerifyMode.COMPACT and (
-            self.is_verify_all
+            self._fixed_drafts is not None
+            or self.is_verify_all
             or (
                 dp_tier_num_tokens is None
                 and self._plan_verifies_every_draft(
@@ -475,11 +488,20 @@ class DSparkVerifyPlanner:
                 self._uniform_layout_cache[key] = uniform_ragged_layout(
                     bs=key[0],
                     device=device,
-                    verify_num_draft_tokens=self.verify_num_draft_tokens,
+                    verify_num_draft_tokens=(
+                        self.verify_num_draft_tokens
+                        if self._fixed_drafts is None
+                        else self._fixed_drafts + 1
+                    ),
                     ragged_verify_mode=self._ragged_verify_mode,
                     model_runner=self.model_runner,
                     tier_num_reqs=global_num_reqs,
                 )
+            if (
+                self._fixed_drafts is not None
+                and self._uniform_layout_cache[key] is None
+            ):
+                raise RuntimeError("Fixed verify exceeds the captured grid.")
             return self._uniform_layout_cache[key]
         verify_lens = self._schedule_verify_lens(
             req_pool_indices=req_pool_indices,
@@ -962,9 +984,14 @@ class VerifyBudgetDecision(msgspec.Struct):
 def compute_verify_token_budget(
     *,
     history_survival_probs: torch.Tensor,
-    sps_table: Union[SpsCostTable, SpsAdditiveCostTable],
+    sps_table: Union[SpsCostTable, SpsAdditiveCostTable, DFlashProfile],
     cfg: DSparkScheduleConfig,
 ) -> VerifyBudgetDecision:
+    if isinstance(sps_table, DFlashProfile):
+        budget, seconds, rate = sps_table.choose(history_survival_probs)
+        return VerifyBudgetDecision(
+            budget=budget, predicted_step_seconds=seconds, predicted_theta=rate
+        )
     num_requests = history_survival_probs.shape[0]
     max_len = cfg.resolved_max_verify_len()
 
@@ -1032,7 +1059,7 @@ class HostConfidenceBudgetPlanner:
     def __init__(
         self,
         *,
-        sps_table: SpsCostTable,
+        sps_table: Union[SpsCostTable, SpsAdditiveCostTable, DFlashProfile],
         cfg: DSparkScheduleConfig,
         model_runner,
         relay_lag_steps: int = 1,

@@ -423,7 +423,14 @@ class Mxfp4Config(QuantizationConfig):
                 raise NotImplementedError
         elif isinstance(layer, FusedMoE):
             if self.is_checkpoint_mxfp4_serialized:
-                return Mxfp4MoEMethod(prefix=prefix)
+                method = Mxfp4MoEMethod(prefix=prefix)
+                if get_moe_runner_backend().is_humming():
+                    from sglang.srt.layers.quantization.mxfp4_humming_moe import (
+                        Mxfp4HummingMoEMethod,
+                    )
+
+                    return Mxfp4HummingMoEMethod(method, prefix, serialized=True)
+                return method
             elif _is_hip:
                 return Mxfp4DynamicQuantMoEMethod()
             else:

@@ -768,6 +768,17 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.model_runner.shared_read_done_event = read_done
 
     def _build_ragged_verify_token_buckets(self) -> list[int]:
+        if path := get_spec().speculative_dflash_profile:
+            from sglang.srt.speculative.dspark_components.dflash_profile import (
+                load_dflash_profile,
+            )
+
+            profile = load_dflash_profile(path)
+            if self.captured_req_width != 16 or self.max_bs != profile.capacity:
+                raise ValueError(
+                    f"Expected D16 with capture capacity {profile.capacity}."
+                )
+            return list(profile.graph_tokens)
         buckets = sorted({bs * self.captured_req_width for bs in self.capture_bs})
         assert buckets and buckets[0] > 0, f"{buckets=}"
         return buckets

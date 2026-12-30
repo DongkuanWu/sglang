@@ -44,9 +44,19 @@ def speculative_sampling_classic_kernel(
     BLOCK_V: tl.constexpr,
     BLOCK_VERIFICATION: tl.constexpr = False,
     BLOCK_REDUCE: tl.constexpr = 4096,
+    PackedIndptr=None,
 ):
     pid = tl.program_id(0)
     cur_prob_row = 0
+    # Only the target rows are packed. Retrieval indices, proposal rows, and
+    # random draws use the original full block stride.
+    if PackedIndptr is not None:
+        start = tl.load(PackedIndptr + pid)
+        slots = tl.load(PackedIndptr + pid + 1) - start
+        target_offset = start * stride_tp_s
+    else:
+        slots = NUM_SLOTS
+        target_offset = pid * stride_tp_b
 
     cand_ptr_base = Candidates + pid * stride_cand_b
     idx_ptr_base = RetriveIndex + pid * stride_idx_b
@@ -140,11 +150,11 @@ def speculative_sampling_classic_kernel(
         step = 1
         continue_verifying = 1
         # At each token-verification loop entry, cur_prob_row == num_accept == step - 1.
-        while (step < NUM_SLOTS) and (continue_verifying == 1):
+        while (step < slots) and (continue_verifying == 1):
             draft_token = tl.load(cand_ptr_base + step * stride_cand_s)
             p = tl.load(
                 TargetProbs
-                + pid * stride_tp_b
+                + target_offset
                 + cur_prob_row * stride_tp_s
                 + draft_token * stride_tp_v
             )
@@ -173,10 +183,10 @@ def speculative_sampling_classic_kernel(
     tl.store(AcceptTokenNum + pid, num_accept)
 
     # Final Sampling
-    all_drafts_accepted = num_accept == NUM_SLOTS - 1
+    all_drafts_accepted = num_accept == slots - 1
     coin_final = tl.load(UniformSamplesFinal + pid)
 
-    tp_base_ptr = TargetProbs + (pid * stride_tp_b) + (cur_prob_row * stride_tp_s)
+    tp_base_ptr = TargetProbs + (target_offset) + (cur_prob_row * stride_tp_s)
     # DraftProbs has only num_steps rows (TargetProbs has num_steps + 1). When
     # all drafts are accepted cur_prob_row == num_steps is out of bounds for
     # DraftProbs, but the all-accepted branch samples pure target p and never
@@ -1141,8 +1151,15 @@ def chain_speculative_sampling_triton(
     deterministic,  # not used
     *,
     block_verification: bool = False,
+    packed_indptr=None,
 ):
     batch_size, num_slots = candidates.shape
+    if packed_indptr is not None:
+        assert not block_verification
+        assert (
+            packed_indptr.shape == (batch_size + 1,) and packed_indptr.is_contiguous()
+        )
+        assert target_probs.shape[0] == 1
     vocab_size = target_probs.shape[-1]
     # Keep CDF tiles small, and cap multi-tile reductions to avoid register spills.
     block_reduce = min(triton.next_power_of_2(vocab_size), 32768)
@@ -1175,7 +1192,7 @@ def chain_speculative_sampling_triton(
         )
         return
 
-    if not block_verification:
+    if not block_verification and packed_indptr is None:
         num_tiles = triton.cdiv(vocab_size, block_v)
         if _should_split_final_sampling(
             batch_size, num_tiles, target_probs.device
@@ -1226,5 +1243,6 @@ def chain_speculative_sampling_triton(
         BLOCK_V=block_v,
         BLOCK_VERIFICATION=block_verification,
         BLOCK_REDUCE=block_reduce,
+        PackedIndptr=packed_indptr,
         num_warps=num_warps,
     )

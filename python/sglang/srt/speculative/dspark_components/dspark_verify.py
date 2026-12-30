@@ -713,7 +713,9 @@ class TargetVerifyExecutor:
         device: str,
         verify_window: VerifyWindow,
         inject_gate: bool = False,
+        keep_packed_logits: bool = False,
     ) -> tuple[TargetVerifyResult, torch.Tensor]:
+        assert not keep_packed_logits or self.verify_epilogue is None
         stride = self.verify_num_draft_tokens
         full_block = layout.is_full_block(stride)
         if full_block:
@@ -767,12 +769,16 @@ class TargetVerifyExecutor:
             if full_block:
                 strided_logits, hidden_strided = compact_logits, compact_hidden
             else:
-                strided_logits = ScatterCompactToStrided.execute(
-                    compact=compact_logits,
-                    layout=layout,
-                    fill_value=_PADDING_LOGIT,
-                    point_mass_fill=True,
-                    verify_num_draft_tokens=stride,
+                strided_logits = (
+                    compact_logits
+                    if keep_packed_logits
+                    else ScatterCompactToStrided.execute(
+                        compact=compact_logits,
+                        layout=layout,
+                        fill_value=_PADDING_LOGIT,
+                        point_mass_fill=True,
+                        verify_num_draft_tokens=stride,
+                    )
                 )
                 hidden_strided = ScatterCompactToStrided.execute(
                     compact=compact_hidden,

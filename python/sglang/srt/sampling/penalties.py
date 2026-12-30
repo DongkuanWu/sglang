@@ -483,8 +483,10 @@ class PenaltyRows:
                 tables.counts,
                 tables.lens,
                 *params,
+                packed_indptr=verify_rows.packed_indptr,
             )
         else:
+            assert verify_rows.packed_indptr is None
             self._apply_verify_torch(
                 logits,
                 verify_rows,

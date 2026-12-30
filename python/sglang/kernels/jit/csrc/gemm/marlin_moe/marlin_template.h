@@ -510,6 +510,12 @@ __global__ void Marlin(
     }
   }
 
+#ifdef SGL_MARLIN_MOE_K_ALIGNED
+  // The ablation keeps each CTA stripe on a whole number of K sweeps.
+  // This removes split-K reductions at the cost of a less even work split.
+  iters = k_tiles * div_ceil(iters, k_tiles);
+#endif
+
   int slice_row = (iters * blockIdx.x) % k_tiles;
   int slice_col_par = (iters * blockIdx.x) / k_tiles;
   int slice_col = slice_col_par;
